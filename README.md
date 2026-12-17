@@ -47,6 +47,18 @@
 
 ---
 
+## 下载版本
+
+Releases 页面提供两种可直接运行的包，均含主程序与 BASS 解码器（MP3 / WAV / OGG / FLAC / M4A-AAC），无需另行安装：
+
+- **`MediaPlayer-2.2-lite.zip` · 精简版（约 521 KB）**：不含界面字体，使用系统字体，功能完全一致。**推荐**只想听歌、看重小体积的用户。
+- **`MediaPlayer-2.2-portable.zip` · 完整版（约 17 MB）**：内含 HarmonyOS Sans SC 三个字重的字体，界面观感与截图一致。
+- **`MediaPlayer-2.2-Setup.exe` · 安装器**：完整版的一键安装（自带字体）。
+
+> 字体只影响界面外观，不影响播放、标签、封面等功能。Opus 需额外插件，当前包均不含。
+
+---
+
 ## 环境要求
 
 - **系统**：Windows 10/11 x64（应用为 Win32 x64 GUI 程序）。
