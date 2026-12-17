@@ -1,0 +1,177 @@
+; ============================================================
+; 文件夹导入
+; ============================================================
+section .bss
+g_folder_display resb 1040
+g_folder_path    resb 1040
+g_folder_depth   resd 1
+
+FOLDER_MAX_DEPTH equ 32
+
+section .data
+w_star dw 0x002A, 0
+
+section .text
+
+; rcx=目标（至少 1040 字节），rdx=父路径，r8=子项；自动补反斜杠
+build_child_path:
+    sub rsp, 0x38
+    mov [rsp+0x20], rcx
+    mov [rsp+0x28], r8
+    call path_copy
+    mov rcx, [rsp+0x20]
+    call [__imp_lstrlenW]
+    test eax, eax
+    jz .append_name
+    mov rdx, [rsp+0x20]
+    movzx eax, word [rdx+rax*2-2]
+    cmp eax, 0x5C
+    je .append_name
+    cmp eax, 0x2F
+    je .append_name
+    mov rcx, [rsp+0x20]
+    lea rdx, [rel w_backslash]
+    call path_append
+.append_name:
+    mov rcx, [rsp+0x20]
+    mov rdx, [rsp+0x28]
+    call path_append
+    add rsp, 0x38
+    ret
+
+; rcx=文件夹路径；递归导入音频文件（最大深度 FOLDER_MAX_DEPTH）
+folder_import_recursive:
+    sub rsp, 0x6F8
+    inc dword [rel g_folder_depth]
+    cmp dword [rel g_folder_depth], FOLDER_MAX_DEPTH
+    jle .depth_ok
+    dec dword [rel g_folder_depth]
+    add rsp, 0x6F8
+    ret
+.depth_ok:
+    mov [rsp+0x20], rcx
+    lea rcx, [rsp+0x40]
+    mov rdx, [rsp+0x20]
+    lea r8, [rel w_star]
+    call build_child_path
+    lea rcx, [rsp+0x40]
+    lea rdx, [rsp+0x460]
+    call [__imp_FindFirstFileW]
+    mov rdx, -1
+    cmp rax, rdx
+    je .done
+    mov [rsp+0x28], rax
+.loop:
+    lea r8, [rsp+0x460+44]
+    cmp word [r8], '.'
+    jne .not_dot
+    cmp word [r8+2], 0
+    je .next
+    cmp word [r8+2], '.'
+    jne .not_dot
+    cmp word [r8+4], 0
+    je .next
+.not_dot:
+    lea rcx, [rsp+0x40]
+    mov rdx, [rsp+0x20]
+    lea r8, [rsp+0x460+44]
+    call build_child_path
+    mov eax, [rsp+0x460]
+    test eax, 0x10
+    jz .file
+    test eax, 0x400
+    jnz .next
+    lea rcx, [rsp+0x40]
+    call folder_import_recursive
+    jmp .next
+.file:
+    lea rcx, [rsp+0x40]
+    call audio_format_label
+    test rax, rax
+    jz .next
+    lea rcx, [rsp+0x40]
+    call import_audio_path
+.next:
+    mov rcx, [rsp+0x28]
+    lea rdx, [rsp+0x460]
+    call [__imp_FindNextFileW]
+    test eax, eax
+    jnz .loop
+    mov rcx, [rsp+0x28]
+    call [__imp_FindClose]
+.done:
+    dec dword [rel g_folder_depth]
+    add rsp, 0x6F8
+    ret
+
+; rcx=文件夹路径；开始静默批量导入
+folder_import_start:
+    sub rsp, 0x38
+    test rcx, rcx
+    jz .done
+    cmp word [rcx], 0
+    je .done
+    mov [rsp+0x20], rcx
+    mov eax, [rel g_track_count]
+    mov [rsp+0x28], eax
+    mov dword [rel g_folder_depth], 0
+    mov dword [rel g_import_silent], 1
+    mov rcx, [rsp+0x20]
+    call folder_import_recursive
+    mov ecx, [rsp+0x28]
+    call finish_batch_import
+.done:
+    add rsp, 0x38
+    ret
+
+open_folder_dialog:
+    sub rsp, 0x78
+    xor ecx, ecx
+    mov edx, 2
+    call [__imp_CoInitializeEx]
+    mov [rsp+0x60], eax
+    mov rax, [rel g_hwnd]
+    mov [rsp+0x20], rax
+    mov qword [rsp+0x28], 0
+    lea rax, [rel g_folder_display]
+    mov [rsp+0x30], rax
+    lea rax, [rel s_folder_title]
+    mov [rsp+0x38], rax
+    mov dword [rsp+0x40], 0x51
+    mov dword [rsp+0x44], 0
+    mov qword [rsp+0x48], 0
+    mov qword [rsp+0x50], 0
+    mov dword [rsp+0x58], 0
+    mov dword [rsp+0x5C], 0
+    lea rcx, [rsp+0x20]
+    call [__imp_SHBrowseForFolderW]
+    test rax, rax
+    jz .cleanup
+    mov [rsp+0x68], rax
+    mov rcx, rax
+    lea rdx, [rel g_folder_path]
+    call [__imp_SHGetPathFromIDListW]
+    test eax, eax
+    jz .free_pidl
+    mov rcx, [rsp+0x68]
+    call [__imp_CoTaskMemFree]
+    mov qword [rsp+0x68], 0
+    lea rcx, [rel g_folder_path]
+    cmp word [rcx], 0
+    je .cleanup
+    call folder_import_start
+    jmp .cleanup
+.free_pidl:
+    mov rcx, [rsp+0x68]
+    call [__imp_CoTaskMemFree]
+.cleanup:
+    mov eax, [rsp+0x60]
+    cmp eax, 0
+    je .uninit
+    cmp eax, 1
+    jne .done
+.uninit:
+    call [__imp_CoUninitialize]
+.done:
+    add rsp, 0x78
+    ret

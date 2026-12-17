@@ -1,0 +1,31 @@
+# Build outputs
+/build/
+/dist/
+
+# User data / debug dumps
+*.dat
+state.bin
+*.tmp
+*.log
+*.pdb
+*.map
+*.lst
+*.obj
+*.res
+
+# Optional fonts / third-party binaries (never commit)
+/assets/fonts/
+**/*.dll
+**/*.exe
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local editor / OS files
+.vscode/
+.vs/
+.idea/
+Thumbs.db
+desktop.ini

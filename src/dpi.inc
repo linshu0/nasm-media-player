@@ -1,0 +1,140 @@
+; ============================================================
+; DPI 适配：逻辑坐标与物理像素换算、GDI 映射模式
+; 界面布局继续使用 96 DPI 逻辑坐标，绘制时统一按窗口 DPI 缩放。
+; ============================================================
+section .bss
+g_dpi                  resd 1
+g_dpi_override         resd 1
+g_client_phys_w        resd 1
+g_client_phys_h        resd 1
+g_dpi_env_buf          resb 32
+
+section .text
+
+; 读取系统 DPI；可用 MP_DPI_OVERRIDE 强制指定，仅用于离线测试
+dpi_init:
+    sub rsp, 0x28
+    mov dword [rel g_dpi], 96
+    mov dword [rel g_dpi_override], 0
+    call [__imp_GetDpiForSystem]
+    test eax, eax
+    jz .check_env
+    cmp eax, 48
+    jb .check_env
+    cmp eax, 480
+    ja .check_env
+    mov [rel g_dpi], eax
+.check_env:
+    lea rcx, [rel s_dpi_env]
+    lea rdx, [rel g_dpi_env_buf]
+    mov r8d, 31
+    call [__imp_GetEnvironmentVariableW]
+    test eax, eax
+    jz .done
+    lea rdx, [rel g_dpi_env_buf]
+    xor eax, eax
+.parse:
+    movzx ecx, word [rdx]
+    test ecx, ecx
+    jz .parsed
+    sub ecx, '0'
+    cmp ecx, 9
+    ja .done
+    imul eax, eax, 10
+    add eax, ecx
+    add rdx, 2
+    jmp .parse
+.parsed:
+    cmp eax, 48
+    jb .done
+    cmp eax, 480
+    ja .done
+    mov [rel g_dpi], eax
+    mov dword [rel g_dpi_override], 1
+.done:
+    add rsp, 0x28
+    ret
+
+; 窗口创建/移动后按实际窗口 DPI 校正（测试覆盖时不覆盖）
+dpi_refresh_window:
+    sub rsp, 0x28
+    cmp dword [rel g_dpi_override], 0
+    jne .done
+    mov rcx, [rel g_hwnd]
+    test rcx, rcx
+    jz .done
+    call [__imp_GetDpiForWindow]
+    test eax, eax
+    jz .done
+    cmp eax, 48
+    jb .done
+    cmp eax, 480
+    ja .done
+    mov [rel g_dpi], eax
+.done:
+    add rsp, 0x28
+    ret
+
+; ecx=logical，返回 eax=physical
+dpi_scale_value:
+    mov eax, ecx
+    imul eax, [rel g_dpi]
+    cdq
+    mov ecx, 96
+    idiv ecx
+    ret
+
+; ecx=physical，返回 eax=logical
+dpi_unscale_value:
+    mov eax, ecx
+    imul eax, eax, 96
+    cdq
+    mov ecx, [rel g_dpi]
+    idiv ecx
+    ret
+
+; 从窗口客户区更新物理/逻辑尺寸（不触发 layout_update 或重绘）
+client_metrics_refresh:
+    sub rsp, 0x28
+    mov rcx, [rel g_hwnd]
+    lea rdx, [rel g_rc]
+    call [__imp_GetClientRect]
+    mov eax, [rel g_rc+8]
+    mov [rel g_client_phys_w], eax
+    mov ecx, eax
+    call dpi_unscale_value
+    mov [rel g_clientW], eax
+    mov eax, [rel g_rc+12]
+    mov [rel g_client_phys_h], eax
+    mov ecx, eax
+    call dpi_unscale_value
+    mov [rel g_clientH], eax
+    add rsp, 0x28
+    ret
+
+; rcx=HDC：建立 96 逻辑单位 -> g_dpi 物理像素的映射
+dpi_mapping_apply:
+    sub rsp, 0x38
+    mov [rsp+0x30], rcx
+    mov edx, 8
+    call [__imp_SetMapMode]
+    mov rcx, [rsp+0x30]
+    mov edx, 96
+    mov r8d, 96
+    xor r9d, r9d
+    call [__imp_SetWindowExtEx]
+    mov rcx, [rsp+0x30]
+    mov edx, [rel g_dpi]
+    mov r8d, edx
+    xor r9d, r9d
+    call [__imp_SetViewportExtEx]
+    add rsp, 0x38
+    ret
+
+; rcx=HDC：恢复 MM_TEXT（用于 GDI+ 与最终 BitBlt）
+dpi_mapping_reset:
+    sub rsp, 0x28
+    mov edx, 1
+    call [__imp_SetMapMode]
+    add rsp, 0x28
+    ret

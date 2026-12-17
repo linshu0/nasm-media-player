@@ -1,0 +1,687 @@
+; ============================================================
+; 标题栏搜索
+; ============================================================
+SEARCH_HISTORY_MAGIC      equ 0x48435253
+SEARCH_HISTORY_VERSION    equ 1
+SEARCH_HISTORY_MAX        equ 8
+SEARCH_HISTORY_STRIDE     equ 128
+SEARCH_HISTORY_FILE_BYTES equ 1040
+GCS_COMPSTR   equ 0x0008
+GCS_RESULTSTR equ 0x0800
+
+section .bss
+g_search_active resd 1
+g_search_len    resd 1
+g_search_text   resb 256
+g_ime_comp      resb 512
+g_search_display resb 1024
+g_search_history_path resb 1040
+g_search_history_buf resb 1040
+
+section .text
+
+search_clear_state:
+    mov dword [rel g_search_len], 0
+    mov dword [rel g_search_active], 0
+    mov word [rel g_search_text], 0
+    mov word [rel g_ime_comp], 0
+    ret
+
+ime_composition_start:
+    sub rsp, 0x88
+    mov word [rel g_ime_comp], 0
+    cmp dword [rel g_search_active], 0
+    je .done
+    mov rcx, [rel g_hwnd]
+    call [__imp_ImmGetContext]
+    test rax, rax
+    jz .done
+    mov [rsp+0x40], rax
+    mov dword [rsp+0x48], 0x0002
+    mov eax, [rel g_clientW]
+    shr eax, 1
+    sub eax, 170
+    mov ecx, eax
+    call dpi_scale_value
+    mov [rsp+0x4C], eax
+    mov ecx, 32
+    call dpi_scale_value
+    mov [rsp+0x50], eax
+    mov dword [rsp+0x54], 0
+    mov dword [rsp+0x58], 0
+    mov dword [rsp+0x5C], 0
+    mov dword [rsp+0x60], 0
+    mov rcx, [rsp+0x40]
+    lea rdx, [rsp+0x48]
+    call [__imp_ImmSetCompositionWindow]
+    mov rcx, [rel g_hwnd]
+    mov rdx, [rsp+0x40]
+    call [__imp_ImmReleaseContext]
+.done:
+    add rsp, 0x88
+    ret
+
+ime_composition_update:
+    sub rsp, 0x58
+    mov [rsp+0x48], ecx
+    cmp dword [rel g_search_active], 0
+    je .clear_only
+    mov rcx, [rel g_hwnd]
+    call [__imp_ImmGetContext]
+    test rax, rax
+    jz .done
+    mov [rsp+0x40], rax
+    test dword [rsp+0x48], GCS_COMPSTR
+    jz .check_result
+    mov rcx, [rsp+0x40]
+    mov edx, GCS_COMPSTR
+    xor r8d, r8d
+    xor r9d, r9d
+    call [__imp_ImmGetCompositionStringW]
+    test eax, eax
+    jle .comp_clear
+    mov ecx, eax
+    cmp ecx, 510
+    jle .comp_len_ok
+    mov ecx, 510
+.comp_len_ok:
+    mov [rsp+0x4C], ecx
+    mov rcx, [rsp+0x40]
+    mov edx, GCS_COMPSTR
+    lea r8, [rel g_ime_comp]
+    mov r9d, [rsp+0x4C]
+    call [__imp_ImmGetCompositionStringW]
+    test eax, eax
+    js .comp_clear
+    cmp eax, 510
+    jle .comp_store
+    mov eax, 510
+.comp_store:
+    lea rdx, [rel g_ime_comp]
+    mov word [rdx+rax], 0
+    jmp .check_result
+.comp_clear:
+    mov word [rel g_ime_comp], 0
+.check_result:
+    test dword [rsp+0x48], GCS_RESULTSTR
+    jz .release
+    mov word [rel g_ime_comp], 0
+.release:
+    mov rcx, [rel g_hwnd]
+    mov rdx, [rsp+0x40]
+    call [__imp_ImmReleaseContext]
+    jmp .invalidate
+.clear_only:
+    mov word [rel g_ime_comp], 0
+.invalidate:
+    mov rcx, [rel g_hwnd]
+    xor edx, edx
+    xor r8d, r8d
+    call [__imp_InvalidateRect]
+.done:
+    add rsp, 0x58
+    ret
+
+ime_composition_end:
+    sub rsp, 0x28
+    mov word [rel g_ime_comp], 0
+    mov rcx, [rel g_hwnd]
+    xor edx, edx
+    xor r8d, r8d
+    call [__imp_InvalidateRect]
+    add rsp, 0x28
+    ret
+
+search_refresh:
+    sub rsp, 0x28
+    cmp dword [rel g_view], VIEW_SETTINGS
+    je .settings
+    mov dword [rel g_scroll_top], 0
+    mov dword [rel g_hover_row], -1
+    call rebuild_view
+    call layout_update
+    call invalidate_window
+    jmp .done
+.settings:
+    call settings_update_search
+    call invalidate_window
+.done:
+    add rsp, 0x28
+    ret
+
+; 输入一个 UTF-16 字符；在不聚焦搜索框时忽略
+search_char:
+    sub rsp, 0x28
+    cmp dword [rel g_search_active], 0
+    je .done
+    cmp ecx, 13
+    je .enter
+    cmp ecx, 27
+    je .escape
+    cmp ecx, 8
+    je .backspace
+    cmp ecx, 32
+    jl .done
+    cmp ecx, 127
+    je .done
+    cmp dword [rel g_search_len], 63
+    jge .done
+    mov eax, [rel g_search_len]
+    lea rdx, [rel g_search_text]
+    mov [rdx+rax*2], cx
+    inc eax
+    mov [rel g_search_len], eax
+    mov word [rdx+rax*2], 0
+    call search_refresh
+    jmp .done
+.backspace:
+    mov eax, [rel g_search_len]
+    test eax, eax
+    jz .done
+    dec eax
+    mov [rel g_search_len], eax
+    lea rdx, [rel g_search_text]
+    mov word [rdx+rax*2], 0
+    call search_refresh
+    jmp .done
+.enter:
+    cmp dword [rel g_search_len], 0
+    je .enter_deactivate
+    cmp dword [rel g_view], VIEW_SETTINGS
+    je .enter_deactivate
+    lea rcx, [rel g_search_text]
+    call search_history_add
+  .enter_deactivate:
+  mov dword [rel g_search_active], 0
+  mov word [rel g_ime_comp], 0
+  call invalidate_window
+    jmp .done
+  .escape:
+  mov dword [rel g_search_len], 0
+  mov dword [rel g_search_active], 0
+  mov word [rel g_search_text], 0
+  mov word [rel g_ime_comp], 0
+  call search_refresh
+.done:
+    add rsp, 0x28
+    ret
+
+; rcx=haystack, rdx=needle；返回 eax=1 表示包含（ASCII 不区分大小写）
+wcs_contains_ci:
+    mov r8, rcx
+.outer:
+    mov r9, r8
+    mov r10, rdx
+.inner:
+    movzx eax, word [r10]
+    test eax, eax
+    jz .found
+    mov r11d, eax
+    movzx eax, word [r9]
+    test eax, eax
+    jz .next_start
+    cmp r11d, 0x41
+    jb .needle_case_ok
+    cmp r11d, 0x5A
+    ja .needle_case_ok
+    add r11d, 0x20
+.needle_case_ok:
+    cmp eax, 0x41
+    jb .hay_case_ok
+    cmp eax, 0x5A
+    ja .hay_case_ok
+    add eax, 0x20
+.hay_case_ok:
+    cmp eax, r11d
+    jne .next_start
+    add r9, 2
+    add r10, 2
+    jmp .inner
+.next_start:
+    movzx eax, word [r8]
+    test eax, eax
+    jz .not_found
+    add r8, 2
+    jmp .outer
+.found:
+    mov eax, 1
+    ret
+.not_found:
+    xor eax, eax
+    ret
+
+; rcx=track pointer；搜索标题/艺术家/专辑
+track_matches_search:
+    sub rsp, 0x38
+    mov [rsp+0x20], rcx
+    mov rax, [rsp+0x20]
+    mov rcx, [rax]
+    test rcx, rcx
+    jz .artist
+    lea rdx, [rel g_search_text]
+    call wcs_contains_ci
+    test eax, eax
+    jnz .yes
+.artist:
+    mov rax, [rsp+0x20]
+    mov rcx, [rax+8]
+    test rcx, rcx
+    jz .album
+    lea rdx, [rel g_search_text]
+    call wcs_contains_ci
+    test eax, eax
+    jnz .yes
+.album:
+    mov rax, [rsp+0x20]
+    mov rcx, [rax+16]
+    test rcx, rcx
+    jz .no
+    lea rdx, [rel g_search_text]
+    call wcs_contains_ci
+    test eax, eax
+    jnz .yes
+.no:
+    xor eax, eax
+    add rsp, 0x38
+    ret
+.yes:
+    mov eax, 1
+    add rsp, 0x38
+    ret
+
+filter_view_by_search:
+    sub rsp, 0x48
+    cmp dword [rel g_search_len], 0
+    je .done
+    mov dword [rsp+0x20], 0
+    mov dword [rsp+0x24], 0
+    mov eax, [rel g_view_count]
+    mov [rsp+0x28], eax
+.loop:
+    mov eax, [rsp+0x20]
+    cmp eax, [rsp+0x28]
+    jge .finish
+    lea rdx, [rel g_view_order]
+    mov ecx, [rdx+rax*4]
+    imul ecx, ecx, TRACK_SIZE
+    lea rax, [rel g_tracks]
+    add rax, rcx
+    mov rcx, rax
+    call track_matches_search
+    test eax, eax
+    jz .next
+    mov eax, [rsp+0x20]
+    lea rdx, [rel g_view_order]
+    mov ecx, [rdx+rax*4]
+    mov eax, [rsp+0x24]
+    lea rdx, [rel g_view_order]
+    mov [rdx+rax*4], ecx
+    inc dword [rsp+0x24]
+.next:
+    inc dword [rsp+0x20]
+    jmp .loop
+.finish:
+    mov eax, [rsp+0x24]
+    mov [rel g_view_count], eax
+.done:
+    add rsp, 0x48
+    ret
+
+search_paste:
+    sub rsp, 0x48
+    cmp dword [rel g_search_active], 0
+    je .done
+    mov dword [rsp+0x24], 0
+    mov rcx, [rel g_hwnd]
+    call [__imp_OpenClipboard]
+    test eax, eax
+    jz .done
+    mov ecx, 13
+    call [__imp_GetClipboardData]
+    test rax, rax
+    jz .close
+    mov [rsp+0x20], rax
+    mov rcx, rax
+    call [__imp_GlobalLock]
+    test rax, rax
+    jz .close
+    mov r8, rax
+.paste_loop:
+    movzx eax, word [r8]
+    test eax, eax
+    jz .finish
+    add r8, 2
+    cmp eax, 32
+    jb .paste_loop
+    cmp eax, 127
+    je .paste_loop
+    mov ecx, [rel g_search_len]
+    cmp ecx, 63
+    jge .finish
+    lea rdx, [rel g_search_text]
+    mov [rdx+rcx*2], ax
+    inc ecx
+    mov [rel g_search_len], ecx
+    mov word [rdx+rcx*2], 0
+    mov dword [rsp+0x24], 1
+    jmp .paste_loop
+.finish:
+    mov rcx, [rsp+0x20]
+    call [__imp_GlobalUnlock]
+.close:
+    call [__imp_CloseClipboard]
+    cmp dword [rsp+0x24], 0
+    je .done
+    call search_refresh
+.done:
+    add rsp, 0x48
+    ret
+
+; ============================================================
+; 搜索历史（search_history.dat）
+; ============================================================
+search_history_build_path:
+    sub rsp, 0x28
+    lea rcx, [rel g_search_history_path]
+    lea rdx, [rel g_path_buf]
+    call path_copy
+    lea rcx, [rel g_search_history_path]
+    lea rdx, [rel s_search_history_file]
+    call path_append
+    add rsp, 0x28
+    ret
+
+search_history_copy_slot:
+    xor eax, eax
+.copy_loop:
+    mov r8d, [rdx+rax*4]
+    mov [rcx+rax*4], r8d
+    inc eax
+    cmp eax, 32
+    jl .copy_loop
+    ret
+
+search_history_load:
+    sub rsp, 0x68
+    lea rax, [rel g_search_history_buf]
+    xor ecx, ecx
+    xor edx, edx
+.zero_loop:
+    mov qword [rax+rcx*8], rdx
+    inc ecx
+    cmp ecx, 130
+    jl .zero_loop
+    mov dword [rax], SEARCH_HISTORY_MAGIC
+    mov dword [rax+4], SEARCH_HISTORY_VERSION
+    mov dword [rax+8], 0
+    call search_history_build_path
+    lea rcx, [rel g_search_history_path]
+    mov edx, 0x80000000
+    mov r8d, 1
+    xor r9d, r9d
+    mov qword [rsp+0x20], 3
+    mov qword [rsp+0x28], 0x80
+    mov qword [rsp+0x30], 0
+    call [__imp_CreateFileW]
+    mov rdx, -1
+    cmp rax, rdx
+    je .done
+    mov [rsp+0x40], rax
+    mov dword [rsp+0x48], 0
+    mov rcx, rax
+    lea rdx, [rel g_search_history_buf]
+    mov r8d, SEARCH_HISTORY_FILE_BYTES
+    lea r9, [rsp+0x48]
+    mov qword [rsp+0x20], 0
+    call [__imp_ReadFile]
+    mov rcx, [rsp+0x40]
+    call [__imp_CloseHandle]
+    cmp dword [rsp+0x48], 16
+    jb .reset
+    lea rax, [rel g_search_history_buf]
+    cmp dword [rax], SEARCH_HISTORY_MAGIC
+    jne .reset
+    cmp dword [rax+4], SEARCH_HISTORY_VERSION
+    jne .reset
+    mov ecx, [rax+8]
+    cmp ecx, SEARCH_HISTORY_MAX
+    jbe .count_ok
+    mov ecx, SEARCH_HISTORY_MAX
+.count_ok:
+    mov [rax+8], ecx
+    xor edx, edx
+.sanitize_loop:
+    cmp edx, ecx
+    jge .done
+    mov r8d, edx
+    imul r8d, SEARCH_HISTORY_STRIDE
+    lea r9, [rax+16]
+    add r9, r8
+    mov word [r9+126], 0
+    inc edx
+    jmp .sanitize_loop
+.reset:
+    lea rax, [rel g_search_history_buf]
+    mov dword [rax], SEARCH_HISTORY_MAGIC
+    mov dword [rax+4], SEARCH_HISTORY_VERSION
+    mov dword [rax+8], 0
+.done:
+    add rsp, 0x68
+    ret
+
+search_history_save:
+    sub rsp, 0x28
+    call search_history_build_path
+    lea rcx, [rel g_search_history_path]
+    lea rdx, [rel g_search_history_buf]
+    mov r8d, SEARCH_HISTORY_FILE_BYTES
+    call write_file_atomic
+    add rsp, 0x28
+    ret
+
+; rcx = 要记录的查询字符串
+search_history_add:
+    sub rsp, 0x58
+    mov [rsp+0x20], rcx
+    call [__imp_lstrlenW]
+    test eax, eax
+    jz .done
+    lea rax, [rel g_search_history_buf]
+    mov ecx, [rax+8]
+    cmp ecx, SEARCH_HISTORY_MAX
+    jbe .count_ok
+    mov ecx, SEARCH_HISTORY_MAX
+    mov [rax+8], ecx
+.count_ok:
+    mov [rsp+0x28], ecx
+    mov dword [rsp+0x2C], 0
+.find_loop:
+    mov eax, [rsp+0x2C]
+    cmp eax, [rsp+0x28]
+    jge .not_found
+    mov ecx, eax
+    imul ecx, SEARCH_HISTORY_STRIDE
+    lea r8, [rel g_search_history_buf+16]
+    add r8, rcx
+    mov rcx, r8
+    mov rdx, [rsp+0x20]
+    call [__imp_lstrcmpiW]
+    test eax, eax
+    jz .found
+    inc dword [rsp+0x2C]
+    jmp .find_loop
+.found:
+    mov eax, [rsp+0x2C]
+    test eax, eax
+    jz .insert
+    mov [rsp+0x30], eax
+.shift_found:
+    mov eax, [rsp+0x30]
+    test eax, eax
+    jz .insert
+    mov ecx, eax
+    imul ecx, SEARCH_HISTORY_STRIDE
+    lea rdx, [rel g_search_history_buf+16]
+    add rdx, rcx
+    lea r8, [rdx-128]
+    mov rcx, rdx
+    mov rdx, r8
+    call search_history_copy_slot
+    dec dword [rsp+0x30]
+    jmp .shift_found
+.not_found:
+    mov eax, [rsp+0x28]
+    cmp eax, SEARCH_HISTORY_MAX
+    jae .count_full
+    inc eax
+    jmp .new_count_ok
+.count_full:
+    mov eax, SEARCH_HISTORY_MAX
+.new_count_ok:
+    mov [rsp+0x34], eax
+    dec eax
+    mov [rsp+0x30], eax
+.shift_new:
+    mov eax, [rsp+0x30]
+    cmp eax, 1
+    jl .insert_new
+    mov ecx, eax
+    imul ecx, SEARCH_HISTORY_STRIDE
+    lea rdx, [rel g_search_history_buf+16]
+    add rdx, rcx
+    lea r8, [rdx-128]
+    mov rcx, rdx
+    mov rdx, r8
+    call search_history_copy_slot
+    dec dword [rsp+0x30]
+    jmp .shift_new
+.insert_new:
+    mov eax, [rsp+0x34]
+    mov [rel g_search_history_buf+8], eax
+.insert:
+    lea rcx, [rel g_search_history_buf+16]
+    mov rdx, [rsp+0x20]
+    mov r8d, 64
+    call [__imp_lstrcpynW]
+    call search_history_save
+.done:
+    add rsp, 0x58
+    ret
+
+search_history_clear:
+    sub rsp, 0x28
+    lea rax, [rel g_search_history_buf]
+    mov dword [rax], SEARCH_HISTORY_MAGIC
+    mov dword [rax+4], SEARCH_HISTORY_VERSION
+    mov dword [rax+8], 0
+    lea rax, [rax+16]
+    xor ecx, ecx
+    xor edx, edx
+.zero_loop:
+    mov qword [rax+rcx*8], rdx
+    inc ecx
+    cmp ecx, 128
+    jl .zero_loop
+    call search_history_save
+    add rsp, 0x28
+    ret
+
+; ecx = 历史条目索引，0 为最新
+search_history_apply:
+    sub rsp, 0x38
+    cmp ecx, SEARCH_HISTORY_MAX
+    jae .done
+    mov eax, [rel g_search_history_buf+8]
+    cmp ecx, eax
+    jae .done
+    mov eax, ecx
+    imul eax, SEARCH_HISTORY_STRIDE
+    lea rdx, [rel g_search_history_buf+16]
+    add rdx, rax
+    lea rcx, [rel g_search_text]
+    mov r8d, 64
+    call [__imp_lstrcpynW]
+    lea rcx, [rel g_search_text]
+    call [__imp_lstrlenW]
+    mov [rel g_search_len], eax
+    mov dword [rel g_search_active], 1
+    lea rcx, [rel g_search_text]
+    call search_history_add
+    call search_refresh
+.done:
+    add rsp, 0x38
+    ret
+
+show_search_history_menu:
+    sub rsp, 0x58
+    call [__imp_CreatePopupMenu]
+    test rax, rax
+    jz .done
+    mov [rsp+0x30], rax
+    mov ecx, [rel g_search_history_buf+8]
+    cmp ecx, SEARCH_HISTORY_MAX
+    jbe .count_ok
+    mov ecx, SEARCH_HISTORY_MAX
+.count_ok:
+    mov [rsp+0x40], ecx
+    test ecx, ecx
+    jnz .has_items
+    mov rcx, [rsp+0x30]
+    mov edx, 0x3
+    xor r8d, r8d
+    lea r9, [rel s_search_history_empty]
+    call [__imp_AppendMenuW]
+    jmp .after_items
+.has_items:
+    mov dword [rsp+0x44], 0
+.item_loop:
+    mov eax, [rsp+0x44]
+    cmp eax, [rsp+0x40]
+    jge .after_items
+    imul ecx, eax, SEARCH_HISTORY_STRIDE
+    lea r9, [rel g_search_history_buf+16]
+    add r9, rcx
+    mov r8d, eax
+    add r8d, CMD_SEARCH_HISTORY_BASE
+    mov rcx, [rsp+0x30]
+    xor edx, edx
+    call [__imp_AppendMenuW]
+    inc dword [rsp+0x44]
+    jmp .item_loop
+.after_items:
+    mov rcx, [rsp+0x30]
+    mov edx, 0x800
+    xor r8d, r8d
+    xor r9d, r9d
+    call [__imp_AppendMenuW]
+    mov edx, 0x3
+    cmp dword [rsp+0x40], 0
+    je .clear_disabled
+    xor edx, edx
+.clear_disabled:
+    mov rcx, [rsp+0x30]
+    mov r8d, CMD_SEARCH_HISTORY_CLEAR
+    lea r9, [rel s_search_history_clear]
+    call [__imp_AppendMenuW]
+    lea rcx, [rsp+0x38]
+    call [__imp_GetCursorPos]
+    mov rcx, [rel g_hwnd]
+    call [__imp_SetForegroundWindow]
+    mov rcx, [rsp+0x30]
+    xor edx, edx
+    mov r8d, [rsp+0x38]
+    mov r9d, [rsp+0x3C]
+    mov rax, [rel g_hwnd]
+    mov [rsp+0x20], rax
+    mov qword [rsp+0x28], 0
+    call [__imp_TrackPopupMenuEx]
+    mov rcx, [rel g_hwnd]
+    xor edx, edx
+    xor r8d, r8d
+    xor r9d, r9d
+    call [__imp_PostMessageW]
+    mov rcx, [rsp+0x30]
+    call [__imp_DestroyMenu]
+.done:
+    add rsp, 0x58
+    ret

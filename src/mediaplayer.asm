@@ -1,0 +1,6231 @@
+; ============================================================
+; 媒体播放器 · 纯 NASM x64 / Win32 原生界面
+; M0：自定义标题栏、系统主题、HarmonyOS 字体、Fluent 图标
+; 仅使用 Windows 系统库，不依赖 .NET / WinUI 运行时
+; ============================================================
+bits 64
+default rel
+
+; 功能开关：桌面歌词模块已完成基础实现，但按要求暂不启用；
+; 代码和接口保留在 desktollyrics.inc，后续把该值改为 1 即可重新接入。
+%define ENABLE_DESKTOP_LYRICS 0
+
+%macro IMPORT 1
+    extern __imp_%1
+%endmacro
+
+; kernel32
+IMPORT ExitProcess
+IMPORT GetModuleHandleW
+IMPORT GetModuleFileNameW
+IMPORT lstrcpyW
+IMPORT lstrcatW
+IMPORT lstrlenW
+IMPORT lstrcmpiW
+IMPORT lstrcpynW
+IMPORT MultiByteToWideChar
+IMPORT LoadLibraryW
+IMPORT GetProcAddress
+IMPORT GetCommandLineW
+IMPORT CommandLineToArgvW
+IMPORT LocalFree
+IMPORT CreateMutexW
+IMPORT GetLastError
+IMPORT Sleep
+; user32
+IMPORT SetProcessDpiAwarenessContext
+IMPORT RegisterClassExW
+IMPORT CreateWindowExW
+IMPORT ShowWindow
+IMPORT UpdateWindow
+IMPORT GetMessageW
+IMPORT TranslateMessage
+IMPORT DispatchMessageW
+IMPORT DefWindowProcW
+IMPORT ImmGetContext
+IMPORT ImmReleaseContext
+IMPORT ImmGetCompositionStringW
+IMPORT ImmSetCompositionWindow
+IMPORT RoInitialize
+IMPORT RoUninitialize
+IMPORT RoGetActivationFactory
+IMPORT WindowsCreateString
+IMPORT WindowsDeleteString
+IMPORT GetDpiForWindow
+IMPORT GetDpiForSystem
+IMPORT GetEnvironmentVariableW
+IMPORT SetMapMode
+IMPORT SetWindowExtEx
+IMPORT SetViewportExtEx
+IMPORT InitCommonControlsEx
+IMPORT PostQuitMessage
+IMPORT BeginPaint
+IMPORT EndPaint
+IMPORT InvalidateRect
+IMPORT IntersectClipRect
+IMPORT SelectClipRgn
+IMPORT GetClientRect
+IMPORT SystemParametersInfoW
+IMPORT SetWindowPos
+IMPORT GetWindowRect
+IMPORT IsIconic
+IMPORT LoadCursorW
+IMPORT LoadIconW
+IMPORT ScreenToClient
+IMPORT IsZoomed
+IMPORT SetForegroundWindow
+IMPORT MessageBoxW
+IMPORT TrackMouseEvent
+IMPORT SetTimer
+IMPORT KillTimer
+IMPORT PostMessageW
+IMPORT SetFocus
+IMPORT OpenClipboard
+IMPORT GetClipboardData
+IMPORT GlobalLock
+IMPORT GlobalUnlock
+IMPORT GlobalAlloc
+IMPORT GlobalFree
+IMPORT VirtualAlloc
+IMPORT VirtualFree
+IMPORT CloseClipboard
+IMPORT GetKeyState
+IMPORT SetCapture
+IMPORT ReleaseCapture
+IMPORT RegisterHotKey
+IMPORT UnregisterHotKey
+IMPORT DrawTextW
+IMPORT DestroyWindow
+IMPORT GetSystemMetrics
+IMPORT MonitorFromRect
+IMPORT GetMonitorInfoW
+IMPORT wsprintfW
+IMPORT GetOpenFileNameW
+IMPORT CreateFileW
+IMPORT ReadFile
+IMPORT SetFilePointer
+IMPORT WriteFile
+IMPORT FlushFileBuffers
+IMPORT CloseHandle
+IMPORT DeleteFileW
+IMPORT MoveFileExW
+IMPORT FindFirstFileW
+IMPORT FindNextFileW
+IMPORT FindClose
+IMPORT GetFileAttributesW
+IMPORT GetFileSize
+IMPORT DragAcceptFiles
+IMPORT DragQueryFileW
+IMPORT DragFinish
+; dialogs / text controls
+IMPORT DialogBoxParamW
+IMPORT EndDialog
+IMPORT GetDlgItem
+IMPORT GetDlgItemTextW
+IMPORT SetDlgItemTextW
+IMPORT SetWindowTextW
+IMPORT SendDlgItemMessageW
+; gdi32
+IMPORT AddFontResourceExW
+IMPORT RemoveFontResourceExW
+IMPORT GetFontResourceInfoW
+IMPORT CreateFontW
+IMPORT DeleteObject
+IMPORT SelectObject
+IMPORT CreateCompatibleDC
+IMPORT CreateCompatibleBitmap
+IMPORT DeleteDC
+IMPORT BitBlt
+IMPORT SetTextColor
+IMPORT SetBkMode
+IMPORT CreateSolidBrush
+IMPORT CreatePen
+IMPORT FillRect
+IMPORT RoundRect
+IMPORT Ellipse
+IMPORT GetStockObject
+IMPORT SetBkColor
+IMPORT CreateRoundRectRgn
+; user32 extra
+IMPORT CreatePopupMenu
+IMPORT AppendMenuW
+IMPORT TrackPopupMenuEx
+IMPORT DestroyMenu
+IMPORT GetCursorPos
+; shell32 / ole32
+IMPORT SHBrowseForFolderW
+IMPORT SHGetPathFromIDListW
+IMPORT Shell_NotifyIconW
+IMPORT CreateStreamOnHGlobal
+IMPORT SHCreateMemStream
+IMPORT CoTaskMemFree
+IMPORT CoInitializeEx
+IMPORT CoUninitialize
+; advapi32
+IMPORT RegOpenKeyExW
+IMPORT RegQueryValueExW
+IMPORT RegCloseKey
+; dwmapi
+IMPORT DwmSetWindowAttribute
+; gdiplus
+IMPORT GdiplusStartup
+IMPORT GdiplusShutdown
+IMPORT GdipCreateBitmapFromFile
+IMPORT GdipGetImageHeight
+IMPORT GdipGetImageWidth
+IMPORT GdipGetImageThumbnail
+IMPORT GdipCreateBitmapFromStream
+IMPORT GdipDisposeImage
+IMPORT GdipCreateFromHDC
+IMPORT GdipDeleteGraphics
+IMPORT GdipSetInterpolationMode
+IMPORT GdipDrawImageRectI
+IMPORT GdipFillEllipseI
+IMPORT GdipCreateSolidFill
+IMPORT GdipDeleteBrush
+IMPORT GdipSetSmoothingMode
+IMPORT GdipSetPixelOffsetMode
+IMPORT GdipSetClipHrgn
+IMPORT GdipResetClip
+
+; ---------- Win32 常量 ----------
+TITLEBAR_H      equ 42
+SIDEBAR_W       equ 240
+TOOLBAR_H       equ 48
+TABLE_HEAD_H    equ 32
+ROW_H           equ 42
+PLAYER_H        equ 68
+CAPTION_BTN_W   equ 46
+MIN_WIN_W       equ 1100
+MIN_WIN_H       equ 700
+MAX_USER_PLAYLISTS equ 4
+VIEW_USER_BASE  equ 8
+VIEW_MAX        equ 12
+VIEW_SETTINGS   equ 12
+PLAYLIST_TRACK_STRIDE equ 256
+SET_SEG_W       equ 72
+SET_SEG_H       equ 30
+SET_SEG_GAP     equ 2
+SET_SEG_TOTAL   equ SET_SEG_W*3+SET_SEG_GAP*4
+
+WM_NCCALCSIZE   equ 0x0083
+WM_NCHITTEST    equ 0x0084
+WM_GETMINMAXINFO equ 0x0024
+WM_ERASEBKGND   equ 0x0014
+WM_SIZE         equ 0x0005
+WM_PAINT        equ 0x000F
+WM_MOUSEMOVE    equ 0x0200
+WM_MOUSEWHEEL   equ 0x020A
+WM_MOUSELEAVE   equ 0x02A3
+WM_COMMAND      equ 0x0111
+WM_LBUTTONDOWN  equ 0x0201
+WM_LBUTTONDBLCLK equ 0x0203
+WM_TIMER        equ 0x0113
+WM_SETTINGCHANGE equ 0x001A
+WM_KEYDOWN      equ 0x0100
+WM_CHAR         equ 0x0102
+WM_IME_CHAR     equ 0x0286
+WM_IME_STARTCOMPOSITION equ 0x010D
+WM_IME_ENDCOMPOSITION   equ 0x010E
+WM_IME_COMPOSITION      equ 0x010F
+WM_IME_SETCONTEXT       equ 0x0281
+WM_SMTC_BUTTON          equ 0x8011
+WM_DPICHANGED           equ 0x02E0
+WM_HOTKEY       equ 0x0312
+WM_APPCOMMAND   equ 0x0319
+WM_PASTE        equ 0x0302
+WM_LBUTTONUP    equ 0x0202
+WM_RBUTTONDOWN  equ 0x0204
+WM_DROPFILES    equ 0x0233
+WM_CLOSE        equ 0x0010
+WM_DESTROY      equ 0x0002
+WM_QUERYENDSESSION equ 0x0011
+WM_ENDSESSION   equ 0x0016
+TRAY_CALLBACK   equ 0x8010
+
+SW_SHOW         equ 5
+SW_MINIMIZE     equ 6
+SW_MAXIMIZE     equ 3
+SW_RESTORE      equ 9
+SRCCOPY         equ 0x00CC0020
+TRANSPARENT     equ 1
+DT_SINGLELINE   equ 0x00000020
+DT_VCENTER      equ 0x00000004
+DT_CENTER       equ 0x00000001
+DT_RIGHT        equ 0x00000002
+DT_NOPREFIX     equ 0x00000800
+DT_END_ELLIPSIS equ 0x00008000
+FLAG_LEFT       equ DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS
+FLAG_CENTER     equ FLAG_LEFT | DT_CENTER
+FLAG_RIGHT      equ FLAG_LEFT | DT_RIGHT
+CLEARTYPE_QUALITY equ 5
+HKEY_CURRENT_USER equ 0x80000001
+KEY_READ        equ 0x20019
+DWMWA_USE_IMMERSIVE_DARK_MODE equ 20
+DWMWA_WINDOW_CORNER_PREFERENCE equ 33
+DWMWCP_ROUND    equ 2
+DWMSBT_MAINWINDOW equ 2
+DWMWA_SYSTEMBACKDROP_TYPE equ 38
+
+TME_LEAVE       equ 0x00000002
+
+%macro SET_TEXT 4
+    mov rax, [rel %1]
+    mov [rel g_txt_font], rax
+    mov eax, [rel %2]
+    mov [rel g_txt_color], eax
+    mov dword [rel g_txt_flags], %3
+    mov dword [rel g_txt_h], %4
+%endmacro
+
+%macro TXT 4
+    lea rcx, [rel %1]
+    mov edx, %2
+    mov r8d, %3
+    mov r9d, %4
+    call text_line
+%endmacro
+
+; ---------- 全局变量 ----------
+section .data
+; 单实例互斥体名：Local\MediaPlayer_<数据目录哈希>
+s_mutex_fmt:
+    dw 'L','o','c','a','l',0x005C,'M','e','d','i','a','P','l','a','y','e','r','_','%','0','8','X',0
+
+section .bss
+
+g_mutex         resq 1
+g_mutex_name    resb 128
+g_hInst         resq 1
+g_hwnd          resq 1
+g_window_dc     resq 1
+g_draw_dc       resq 1
+g_mem_dc        resq 1
+g_mem_bmp       resq 1
+g_old_bmp       resq 1
+g_buf_w         resd 1
+g_buf_h         resd 1
+g_paint_full    resd 1
+g_disp_track    resd 1
+g_disp_sec      resd 1
+g_disp_px       resd 1
+g_force_exit    resd 1
+g_txt_sel_font  resq 1
+g_txt_sel_color resd 1
+g_txt_sel_bk    resd 1
+g_brush_cache_count resd 1
+g_brush_cache_col   resd 64
+g_brush_cache_hnd   resq 64
+g_brush_hash_col    resd 64
+g_brush_hash_slot   resd 64
+g_pen_cache_count   resd 1
+g_pen_cache_col     resd 32
+g_pen_cache_hnd     resq 32
+g_pen_hash_col      resd 32
+g_pen_hash_slot     resd 32
+g_stock_null_pen    resq 1
+g_stock_null_brush  resq 1
+g_last_lrc_line     resd 1
+g_col_index_x       resd 1
+g_col_title_x       resd 1
+g_col_title_w       resd 1
+g_ps            resb 80
+g_rc            resb 16
+g_msg           resb 64
+g_wc            resb 80
+g_tme           resb 24
+g_clientW       resd 1
+g_clientH       resd 1
+g_theme_dark    resd 1
+g_hover_btn     resd 1
+g_hover_row     resd 1
+g_mouse_tracked resd 1
+g_playing       resd 1
+g_current       resd 1
+g_selected      resd 1
+g_pos_tenths    resd 1
+g_panel_tab     resd 1
+g_rightW        resd 1
+g_centerX       resd 1
+g_centerW       resd 1
+g_rightX        resd 1
+g_playerY       resd 1
+g_sidebarBottom resd 1
+g_toolbarY      resd 1
+g_tableHeadY    resd 1
+g_rowStartY     resd 1
+g_row_h         resd 1
+g_row_pad       resd 1
+
+; 字体
+g_font_11       resq 1
+g_font_12       resq 1
+g_font_13       resq 1
+g_font_14       resq 1
+g_font_16       resq 1
+g_font_20       resq 1
+g_font_med_13   resq 1
+g_font_med_14   resq 1
+g_font_med_16   resq 1
+g_font_bold_13  resq 1
+g_font_bold_16  resq 1
+g_font_bold_20  resq 1
+g_font_icon_14  resq 1
+g_font_icon_16  resq 1
+g_font_icon_18  resq 1
+g_font_icon_20  resq 1
+g_ui_face       resb 128
+g_custom_font_loaded resb 520
+
+; 文本绘制状态
+g_txt_font      resq 1
+g_txt_color     resd 1
+g_txt_flags     resd 1
+g_txt_h         resd 1
+
+; 主题颜色（COLORREF）
+g_clr_window    resd 1
+g_clr_titlebar  resd 1
+g_clr_sidebar   resd 1
+g_clr_content   resd 1
+g_clr_panel     resd 1
+g_clr_card      resd 1
+g_clr_card_border resd 1
+g_clr_border    resd 1
+g_clr_rowborder resd 1
+g_clr_divider   resd 1
+g_clr_text      resd 1
+g_clr_text2     resd 1
+g_clr_text3     resd 1
+g_clr_accent    resd 1
+g_clr_accent_soft resd 1
+g_clr_hover     resd 1
+g_clr_selected  resd 1
+g_clr_playing   resd 1
+g_clr_input     resd 1
+g_clr_white     resd 1
+g_clr_heart     resd 1
+g_clr_caption_hover resd 1
+g_clr_close_hover resd 1
+g_clr_btn_hover resd 1
+
+; 路径与临时缓冲
+g_path_buf      resb 1040
+g_font_path     resb 1040
+g_time_buf      resb 32
+g_hkey          resq 1
+
+; ---------- 代码 ----------
+section .text
+global Entry
+
+Entry:
+    sub rsp, 0x28
+    mov rcx, -4
+    call [__imp_SetProcessDpiAwarenessContext]
+    call dpi_init
+
+    xor ecx, ecx
+    call [__imp_GetModuleHandleW]
+    mov [rel g_hInst], rax
+    lea rsi, [rel tracks]
+    lea rdi, [rel g_tracks]
+    mov ecx, TRACK_COUNT*TRACK_SIZE/8
+    cld
+    rep movsq
+    mov dword [rel g_track_count], TRACK_COUNT
+    mov dword [rel g_scroll_top], 0
+    mov dword [rel g_view], 0
+    mov dword [rel g_right_hidden], 0
+    call rebuild_queue_order
+    call rebuild_view
+    call history_init
+    mov dword [rel g_current], INITIAL_TRACK
+    mov dword [rel g_selected], INITIAL_TRACK
+    mov dword [rel g_pos_tenths], INITIAL_POS_TENTHS
+    mov dword [rel g_playing], 0
+    mov dword [rel g_hover_row], -1
+    mov dword [rel g_hover_btn], -1
+    mov dword [rel g_panel_tab], 0
+    mov dword [rel g_cover_track], -1
+    mov dword [rel g_disp_track], -1
+    mov dword [rel g_disp_sec], -1
+    mov dword [rel g_disp_px], -1
+    mov dword [rel g_force_exit], 0
+    mov dword [rel g_lrc_loaded], -1
+    mov dword [rel g_ab_a], -1
+    mov dword [rel g_ab_b], -1
+    mov dword [rel g_ab_track], -1
+
+    call init_app_path
+    call ensure_single_instance
+    test eax, eax
+    jz .single_exit
+    call settings_load
+    call load_fonts
+    call theme_apply
+    call gdiplus_init
+    lea rcx, [rel init_common_controls_ex]
+    call [__imp_InitCommonControlsEx]
+
+    call register_class
+    test eax, eax
+    jz .fail
+%if ENABLE_DESKTOP_LYRICS
+    call desktop_lyrics_register
+%endif
+
+    call create_main_window
+    test rax, rax
+    jz .fail
+    mov [rel g_hwnd], rax
+    call dpi_refresh_window
+    mov rcx, [rel g_hwnd]
+    mov edx, 1
+    call [__imp_DragAcceptFiles]
+    call settings_restore_window
+    call media_hotkeys_init
+
+    call theme_apply
+
+    mov rcx, [rel g_hwnd]
+    mov edx, SW_SHOW
+    cmp dword [rel g_start_maximized], 0
+    je .show_normal
+    mov edx, SW_MAXIMIZE
+.show_normal:
+    call [__imp_ShowWindow]
+    mov rcx, [rel g_hwnd]
+    call [__imp_UpdateWindow]
+    mov rcx, [rel g_hwnd]
+    call [__imp_SetForegroundWindow]
+    call tray_init
+    call bass_init
+    call load_library
+    call metadata_load
+    call lyrics_load
+    call rebuild_view
+    cmp dword [rel g_track_count], TRACK_COUNT
+    jle .first_import_done
+    cmp dword [rel g_current], TRACK_COUNT
+    jae .first_import_done
+    mov dword [rel g_current], TRACK_COUNT
+    mov dword [rel g_selected], TRACK_COUNT
+    mov dword [rel g_pos_tenths], 0
+.first_import_done:
+    call layout_update
+    call cover_dispose
+    call invalidate_window
+    call playlists_load
+    call history_load_file
+    call search_history_load
+    call settings_restore_playback
+    call parse_cmdline_import
+    call smtc_init
+%if ENABLE_DESKTOP_LYRICS
+    call desktop_lyrics_sync
+%endif
+    mov rcx, [rel g_hwnd]
+    mov edx, 1
+    mov r8d, 200
+    xor r9d, r9d
+    call [__imp_SetTimer]
+
+.message_loop:
+    lea rcx, [rel g_msg]
+    xor edx, edx
+    xor r8d, r8d
+    xor r9d, r9d
+    call [__imp_GetMessageW]
+    test eax, eax
+    jle .done
+    lea rcx, [rel g_msg]
+    call [__imp_TranslateMessage]
+    lea rcx, [rel g_msg]
+    call [__imp_DispatchMessageW]
+    jmp .message_loop
+
+.done:
+    xor ecx, ecx
+    call [__imp_ExitProcess]
+
+.single_exit:
+    xor ecx, ecx
+    call [__imp_ExitProcess]
+
+.fail:
+    xor ecx, ecx
+    lea rdx, [rel s_error_start]
+    lea r8, [rel s_app_name]
+    xor r9d, r9d
+    call [__imp_MessageBoxW]
+    mov ecx, 1
+    call [__imp_ExitProcess]
+
+; ============================================================
+; 注册窗口类 / 创建窗口
+; ============================================================
+register_class:
+    sub rsp, 0x28
+    mov rcx, [rel g_hInst]
+    mov edx, 101
+    call [__imp_LoadIconW]
+    test rax, rax
+    jnz .have_icon
+    xor ecx, ecx
+    mov edx, 32512
+    call [__imp_LoadIconW]
+.have_icon:
+    mov [rel g_wc+32], rax
+    mov [rel g_wc+72], rax
+    xor ecx, ecx
+    mov edx, 32512
+    call [__imp_LoadCursorW]
+    mov [rel g_wc+40], rax
+    mov dword [rel g_wc], 80
+    mov dword [rel g_wc+4], 0x000B
+    lea rax, [rel WndProc]
+    mov [rel g_wc+8], rax
+    mov dword [rel g_wc+16], 0
+    mov dword [rel g_wc+20], 0
+    mov rax, [rel g_hInst]
+    mov [rel g_wc+24], rax
+    mov qword [rel g_wc+48], 0
+    mov qword [rel g_wc+56], 0
+    lea rax, [rel s_class_name]
+    mov [rel g_wc+64], rax
+    lea rcx, [rel g_wc]
+    call [__imp_RegisterClassExW]
+    add rsp, 0x28
+    ret
+
+create_main_window:
+    sub rsp, 0x88
+    lea rax, [rel s_class_name]
+    mov dword [rsp+0x20], 0x80000000
+    mov dword [rsp+0x28], 0x80000000
+    mov dword [rsp+0x30], 1440
+    mov dword [rsp+0x38], 900
+    mov dword [rsp+0x60], 0
+    mov dword [rsp+0x64], 0
+    mov dword [rsp+0x68], 0
+    mov dword [rsp+0x6C], 0
+    mov ecx, 0x30
+    xor edx, edx
+    lea r8, [rsp+0x60]
+    xor r9d, r9d
+    call [__imp_SystemParametersInfoW]
+    test eax, eax
+    jnz .have_rect
+    mov dword [rsp+0x60], 0
+    mov dword [rsp+0x64], 0
+    xor ecx, ecx
+    call [__imp_GetSystemMetrics]
+    mov [rsp+0x68], eax
+    mov ecx, 1
+    call [__imp_GetSystemMetrics]
+    mov [rsp+0x6C], eax
+.have_rect:
+    mov eax, [rsp+0x68]
+    sub eax, [rsp+0x60]
+    mov [rsp+0x70], eax
+    mov eax, [rsp+0x6C]
+    sub eax, [rsp+0x64]
+    mov [rsp+0x74], eax
+    mov ecx, 1440
+    call dpi_scale_value
+    mov ecx, eax
+    mov eax, [rsp+0x70]
+    sub eax, 40
+    cmp ecx, eax
+    jle .w_ok
+    mov ecx, eax
+.w_ok:
+    mov [rsp+0x30], ecx
+    mov ecx, MIN_WIN_W
+    call dpi_scale_value
+    cmp [rsp+0x30], eax
+    jge .w_ok2
+    mov [rsp+0x30], eax
+.w_ok2:
+    mov ecx, 900
+    call dpi_scale_value
+    mov ecx, eax
+    mov eax, [rsp+0x74]
+    sub eax, 40
+    cmp ecx, eax
+    jle .h_ok
+    mov ecx, eax
+.h_ok:
+    mov [rsp+0x38], ecx
+    mov ecx, MIN_WIN_H
+    call dpi_scale_value
+    cmp [rsp+0x38], eax
+    jge .h_ok2
+    mov [rsp+0x38], eax
+.h_ok2:
+    mov eax, [rsp+0x70]
+    sub eax, [rsp+0x30]
+    sar eax, 1
+    add eax, [rsp+0x60]
+    mov [rsp+0x20], eax
+    mov eax, [rsp+0x74]
+    sub eax, [rsp+0x38]
+    sar eax, 1
+    add eax, [rsp+0x64]
+    mov [rsp+0x28], eax
+    mov qword [rsp+0x40], 0
+    mov qword [rsp+0x48], 0
+    mov rax, [rel g_hInst]
+    mov [rsp+0x50], rax
+    mov qword [rsp+0x58], 0
+    xor ecx, ecx
+    lea rdx, [rel s_class_name]
+    lea r8, [rel s_app_name]
+    mov r9d, 0x02CF0000
+    call [__imp_CreateWindowExW]
+    add rsp, 0x88
+    ret
+
+; ============================================================
+; 主题读取：系统明暗 + 系统强调色
+; ============================================================
+read_reg_dword:
+    ; rcx = subkey, rdx = value name, r8d = default
+    sub rsp, 0x68
+    mov [rsp+0x40], rcx
+    mov [rsp+0x48], rdx
+    mov [rsp+0x50], r8d
+    mov qword [rel g_hkey], 0
+    mov dword [rsp+0x30], 4
+    mov dword [rsp+0x38], 0
+    mov eax, [rsp+0x50]
+    mov [rsp+0x34], eax
+    lea rax, [rel g_hkey]
+    mov [rsp+0x20], rax
+    mov rcx, HKEY_CURRENT_USER
+    mov rdx, [rsp+0x40]
+    xor r8d, r8d
+    mov r9d, KEY_READ
+    call [__imp_RegOpenKeyExW]
+    test eax, eax
+    jnz .default
+    lea rax, [rsp+0x34]
+    mov [rsp+0x20], rax
+    lea rax, [rsp+0x30]
+    mov [rsp+0x28], rax
+    mov rcx, [rel g_hkey]
+    mov rdx, [rsp+0x48]
+    xor r8d, r8d
+    lea r9, [rsp+0x38]
+    call [__imp_RegQueryValueExW]
+    mov [rsp+0x54], eax
+    mov rcx, [rel g_hkey]
+    call [__imp_RegCloseKey]
+    cmp dword [rsp+0x54], 0
+    jnz .default
+    mov eax, [rsp+0x34]
+    add rsp, 0x68
+    ret
+.default:
+    mov eax, [rsp+0x50]
+    add rsp, 0x68
+    ret
+
+blend_color:
+    ; ecx = A, edx = B, r8d = weight of B (0..255); eax = mixed
+    ; 逐通道： (A*(255-w) + B*w) >> 8
+    ; 使用 eax/ebx 作为临时寄存器（rbx 需保存）
+    push rbx
+    mov r9d, 255
+    sub r9d, r8d
+    ; red
+    mov eax, ecx
+    and eax, 0xFF
+    imul eax, r9d
+    mov ebx, edx
+    and ebx, 0xFF
+    imul ebx, r8d
+    add eax, ebx
+    shr eax, 8
+    mov r10d, eax
+    ; green
+    mov eax, ecx
+    shr eax, 8
+    and eax, 0xFF
+    imul eax, r9d
+    mov ebx, edx
+    shr ebx, 8
+    and ebx, 0xFF
+    imul ebx, r8d
+    add eax, ebx
+    shr eax, 8
+    mov ebx, eax
+    shl ebx, 8
+    or r10d, ebx
+    ; blue
+    mov eax, ecx
+    shr eax, 16
+    and eax, 0xFF
+    imul eax, r9d
+    mov ebx, edx
+    shr ebx, 16
+    and ebx, 0xFF
+    imul ebx, r8d
+    add eax, ebx
+    shr eax, 8
+    shl eax, 16
+    or r10d, eax
+    mov eax, r10d
+    pop rbx
+    ret
+
+theme_apply:
+    sub rsp, 0x38
+    ; 明暗
+    lea rcx, [rel s_reg_personalize]
+    lea rdx, [rel s_reg_apps_light]
+    mov r8d, 1
+    call read_reg_dword
+    xor edx, edx
+    test eax, eax
+    setz dl
+    mov [rel g_theme_dark], edx
+    mov eax, [rel g_settings_theme]
+    cmp eax, 1
+    jne .theme_not_light
+    mov dword [rel g_theme_dark], 0
+    jmp .theme_override_done
+.theme_not_light:
+    cmp eax, 2
+    jne .theme_override_done
+    mov dword [rel g_theme_dark], 1
+.theme_override_done:
+    ; 强调色
+    lea rcx, [rel s_reg_dwm]
+    lea rdx, [rel s_reg_accent]
+    mov r8d, 0x00D47800
+    call read_reg_dword
+    and eax, 0x00FFFFFF
+    test eax, eax
+    jnz .accent_ok
+    mov eax, 0x00D47800
+.accent_ok:
+    mov [rel g_clr_accent], eax
+    ; 固定颜色
+    cmp dword [rel g_theme_dark], 0
+    jne .dark
+    mov dword [rel g_clr_window], 0x00F3F3F3
+    mov dword [rel g_clr_titlebar], 0x00F3F3F3
+    mov dword [rel g_clr_sidebar], 0x00F7F7F7
+    mov dword [rel g_clr_content], 0x00FFFFFF
+    mov dword [rel g_clr_panel], 0x00FFFFFF
+    mov dword [rel g_clr_card], 0x00FFFFFF
+    mov dword [rel g_clr_card_border], 0x00E5E5E5
+    mov dword [rel g_clr_border], 0x00E2E2E2
+    mov dword [rel g_clr_rowborder], 0x00EFEFEF
+    mov dword [rel g_clr_divider], 0x00E2E2E2
+    mov dword [rel g_clr_text], 0x001B1B1B
+    mov dword [rel g_clr_text2], 0x005F5F5F
+    mov dword [rel g_clr_text3], 0x008A8A8A
+    mov dword [rel g_clr_hover], 0x00F2F2F2
+    mov dword [rel g_clr_input], 0x00FFFFFF
+    mov dword [rel g_clr_caption_hover], 0x00E5E5E5
+    mov dword [rel g_clr_btn_hover], 0x00F0F0F0
+    ; 淡色强调色混合
+    mov ecx, [rel g_clr_content]
+    mov edx, [rel g_clr_accent]
+    mov r8d, 32
+    call blend_color
+    mov [rel g_clr_accent_soft], eax
+    mov ecx, [rel g_clr_content]
+    mov edx, [rel g_clr_accent]
+    mov r8d, 38
+    call blend_color
+    mov [rel g_clr_selected], eax
+    mov ecx, [rel g_clr_content]
+    mov edx, [rel g_clr_accent]
+    mov r8d, 24
+    call blend_color
+    mov [rel g_clr_playing], eax
+    jmp .finish
+.dark:
+    mov dword [rel g_clr_window], 0x00202020
+    mov dword [rel g_clr_titlebar], 0x00202020
+    mov dword [rel g_clr_sidebar], 0x00262626
+    mov dword [rel g_clr_content], 0x001F1F1F
+    mov dword [rel g_clr_panel], 0x001F1F1F
+    mov dword [rel g_clr_card], 0x002B2B2B
+    mov dword [rel g_clr_card_border], 0x003F3F3F
+    mov dword [rel g_clr_border], 0x003A3A3A
+    mov dword [rel g_clr_rowborder], 0x002C2C2C
+    mov dword [rel g_clr_divider], 0x003A3A3A
+    mov dword [rel g_clr_text], 0x00FFFFFF
+    mov dword [rel g_clr_text2], 0x00C7C7C7
+    mov dword [rel g_clr_text3], 0x00969696
+    mov dword [rel g_clr_hover], 0x002A2A2A
+    mov dword [rel g_clr_input], 0x002D2D2D
+    mov dword [rel g_clr_caption_hover], 0x00303030
+    mov dword [rel g_clr_btn_hover], 0x00323232
+    mov ecx, [rel g_clr_content]
+    mov edx, [rel g_clr_accent]
+    mov r8d, 50
+    call blend_color
+    mov [rel g_clr_accent_soft], eax
+    mov ecx, [rel g_clr_content]
+    mov edx, [rel g_clr_accent]
+    mov r8d, 65
+    call blend_color
+    mov [rel g_clr_selected], eax
+    mov ecx, [rel g_clr_content]
+    mov edx, [rel g_clr_accent]
+    mov r8d, 36
+    call blend_color
+    mov [rel g_clr_playing], eax
+.finish:
+    mov dword [rel g_clr_white], 0x00FFFFFF
+    mov dword [rel g_clr_heart], 0x006C4FE8
+    mov dword [rel g_clr_close_hover], 0x002311E8
+    ; DWM：暗色标题栏 / 圆角 / 尝试系统背景
+    mov rcx, [rel g_hwnd]
+    test rcx, rcx
+    jz .no_dwm
+    lea rax, [rel g_theme_dark]
+    mov rdx, DWMWA_USE_IMMERSIVE_DARK_MODE
+    mov r8, rax
+    mov r9d, 4
+    call [__imp_DwmSetWindowAttribute]
+    mov dword [rsp+0x20], DWMWCP_ROUND
+    mov rcx, [rel g_hwnd]
+    mov edx, DWMWA_WINDOW_CORNER_PREFERENCE
+    lea r8, [rsp+0x20]
+    mov r9d, 4
+    call [__imp_DwmSetWindowAttribute]
+.no_dwm:
+%if ENABLE_DESKTOP_LYRICS
+    call desktop_lyrics_refresh
+%endif
+    add rsp, 0x38
+    ret
+
+; ============================================================
+; 字体：HarmonyOS Sans SC + Segoe Fluent Icons
+; ============================================================
+init_app_path:
+    sub rsp, 0x28
+    xor ecx, ecx
+    lea rdx, [rel g_path_buf]
+    mov r8d, 520
+    call [__imp_GetModuleFileNameW]
+    lea rax, [rel g_path_buf]
+    lea rdx, [rel g_path_buf]
+.find_end:
+    cmp word [rax], 0
+    je .at_end
+    add rax, 2
+    jmp .find_end
+.at_end:
+    cmp rax, rdx
+    jbe .no_slash
+.scan_back:
+    cmp rax, rdx
+    jbe .no_slash
+    sub rax, 2
+    cmp word [rax], 0x5C
+    je .have_slash
+    jmp .scan_back
+.have_slash:
+    add rax, 2
+    mov word [rax], 0
+.no_slash:
+    add rsp, 0x28
+    ret
+
+; ============================================================
+; 安全路径拼接：目标缓冲区至少 1040 字节（520 个 UTF-16 字符）
+; ============================================================
+; rcx=目标, rdx=源；最多复制 519 字符并保证 NUL 结尾
+path_copy:
+    sub rsp, 0x28
+    mov r8d, 520
+    call [__imp_lstrcpynW]
+    add rsp, 0x28
+    ret
+
+; rcx=目标, rdx=后缀；按剩余空间截断追加，保证 NUL 结尾
+path_append:
+    sub rsp, 0x38
+    mov [rsp+0x20], rcx
+    mov [rsp+0x28], rdx
+    call [__imp_lstrlenW]
+    mov [rsp+0x30], eax
+    cmp eax, 519
+    jae .done
+    mov rdx, [rsp+0x20]
+    mov ecx, eax
+    lea rcx, [rdx+rcx*2]
+    mov rdx, [rsp+0x28]
+    mov r8d, 520
+    sub r8d, [rsp+0x30]
+    call [__imp_lstrcpynW]
+.done:
+    add rsp, 0x38
+    ret
+
+; ============================================================
+; 单实例：按程序所在目录创建命名互斥体；已在运行时激活已有窗口并返回 0
+; 返回 eax=1 继续启动
+; ============================================================
+ensure_single_instance:
+    sub rsp, 0x48
+    ; FNV-1a 哈希 g_path_buf（UTF-16 目录路径）
+    lea rcx, [rel g_path_buf]
+    mov eax, 0x811C9DC5
+.hash_loop:
+    movzx edx, word [rcx]
+    test edx, edx
+    jz .hash_done
+    xor eax, edx
+    imul eax, eax, 0x01000193
+    add rcx, 2
+    jmp .hash_loop
+.hash_done:
+    mov [rsp+0x20], eax
+    lea rcx, [rel g_mutex_name]
+    lea rdx, [rel s_mutex_fmt]
+    mov r8d, eax
+    call [__imp_wsprintfW]
+    xor ecx, ecx
+    xor edx, edx
+    lea r8, [rel g_mutex_name]
+    call [__imp_CreateMutexW]
+    test rax, rax
+    jz .first
+    mov [rel g_mutex], rax
+    call [__imp_GetLastError]
+    cmp eax, 183                  ; ERROR_ALREADY_EXISTS
+    jne .first
+    ; 已有同目录实例：直接退出，避免并发写同一份数据文件
+.second_exit:
+    xor eax, eax
+    add rsp, 0x48
+    ret
+.first:
+    mov eax, 1
+    add rsp, 0x48
+    ret
+
+font_remove_custom_loaded:
+    sub rsp, 0x28
+    cmp word [rel g_custom_font_loaded], 0
+    je .done
+    lea rcx, [rel g_custom_font_loaded]
+    mov edx, 0x10
+    xor r8d, r8d
+    call [__imp_RemoveFontResourceExW]
+    mov word [rel g_custom_font_loaded], 0
+.done:
+    add rsp, 0x28
+    ret
+
+; rcx=字体文件路径；注册并读取字体族名写入 g_ui_face，成功返回 eax=1
+font_try_custom_path:
+    sub rsp, 0x48
+    mov [rsp+0x20], rcx
+    call font_remove_custom_loaded
+    mov rcx, [rsp+0x20]
+    mov edx, 0x10
+    xor r8d, r8d
+    call [__imp_AddFontResourceExW]
+    test eax, eax
+    jz .fail
+    lea rcx, [rel g_custom_font_loaded]
+    mov rdx, [rsp+0x20]
+    mov r8d, 260
+    call [__imp_lstrcpynW]
+    mov rcx, [rsp+0x20]
+    mov dword [rsp+0x30], 128
+    lea rdx, [rsp+0x30]
+    lea r8, [rel g_ui_face]
+    mov r9d, 1
+    call [__imp_GetFontResourceInfoW]
+    test eax, eax
+    jz .fail_clean
+    cmp dword [rsp+0x30], 0
+    jle .fail_clean
+    lea rax, [rel g_ui_face]
+    mov word [rax+126], 0
+    mov eax, 1
+    add rsp, 0x48
+    ret
+.fail_clean:
+    call font_remove_custom_loaded
+.fail:
+    xor eax, eax
+    add rsp, 0x48
+    ret
+
+font_apply_face:
+    sub rsp, 0x28
+    mov eax, [rel g_settings_font_mode]
+    cmp eax, 2
+    je .custom
+    cmp eax, 1
+    je .system
+    call font_remove_custom_loaded
+    lea rcx, [rel g_ui_face]
+    lea rdx, [rel s_font_harmony]
+    mov r8d, 64
+    call [__imp_lstrcpynW]
+    jmp .done
+.system:
+    call font_remove_custom_loaded
+    lea rcx, [rel g_ui_face]
+    lea rdx, [rel s_font_system_face]
+    mov r8d, 64
+    call [__imp_lstrcpynW]
+    jmp .done
+.custom:
+    cmp word [rel g_custom_font_path], 0
+    je .fallback
+    lea rcx, [rel g_custom_font_path]
+    call font_try_custom_path
+    test eax, eax
+    jnz .done
+.fallback:
+    lea rcx, [rel g_ui_face]
+    lea rdx, [rel s_font_harmony]
+    mov r8d, 64
+    call [__imp_lstrcpynW]
+.done:
+    add rsp, 0x28
+    ret
+
+font_selection_changed:
+    sub rsp, 0x28
+    call reload_ui_fonts
+    call invalidate_window
+    call settings_save
+    add rsp, 0x28
+    ret
+
+font_pick_custom:
+    sub rsp, 0x38
+    call open_font_dialog
+    test eax, eax
+    jz .done
+    lea rcx, [rel g_open_path]
+    call font_try_custom_path
+    test eax, eax
+    jz .fail
+    lea rcx, [rel g_custom_font_path]
+    lea rdx, [rel g_open_path]
+    mov r8d, 260
+    call [__imp_lstrcpynW]
+    mov dword [rel g_settings_font_mode], 2
+    call font_selection_changed
+    jmp .done
+.fail:
+    call reload_ui_fonts
+    call invalidate_window
+    xor ecx, ecx
+    lea rdx, [rel s_font_load_fail]
+    lea r8, [rel s_app_name]
+    mov r9d, 0x30
+    call [__imp_MessageBoxW]
+.done:
+    add rsp, 0x38
+    ret
+
+load_fonts:
+    sub rsp, 0x28
+    ; 注册 Regular
+    lea rcx, [rel g_font_path]
+    lea rdx, [rel g_path_buf]
+    call path_copy
+    lea rcx, [rel g_font_path]
+    lea rdx, [rel s_font_file_regular]
+    call path_append
+    lea rcx, [rel g_font_path]
+    mov edx, 0x10
+    xor r8d, r8d
+    call [__imp_AddFontResourceExW]
+    ; 注册 Medium
+    lea rcx, [rel g_font_path]
+    lea rdx, [rel g_path_buf]
+    call path_copy
+    lea rcx, [rel g_font_path]
+    lea rdx, [rel s_font_file_medium]
+    call path_append
+    lea rcx, [rel g_font_path]
+    mov edx, 0x10
+    xor r8d, r8d
+    call [__imp_AddFontResourceExW]
+    ; 注册 Bold
+    lea rcx, [rel g_font_path]
+    lea rdx, [rel g_path_buf]
+    call path_copy
+    lea rcx, [rel g_font_path]
+    lea rdx, [rel s_font_file_bold]
+    call path_append
+    lea rcx, [rel g_font_path]
+    mov edx, 0x10
+    xor r8d, r8d
+    call [__imp_AddFontResourceExW]
+    call font_apply_face
+    ; 创建界面字体
+    mov ecx, -12
+    mov edx, 400
+    xor r8d, r8d
+    call make_font
+    mov [rel g_font_11], rax
+    mov ecx, -13
+    mov edx, 400
+    xor r8d, r8d
+    call make_font
+    mov [rel g_font_12], rax
+    mov ecx, -14
+    mov edx, 400
+    xor r8d, r8d
+    call make_font
+    mov [rel g_font_13], rax
+    mov ecx, -15
+    mov edx, 400
+    xor r8d, r8d
+    call make_font
+    mov [rel g_font_14], rax
+    mov ecx, -17
+    mov edx, 400
+    xor r8d, r8d
+    call make_font
+    mov [rel g_font_16], rax
+    mov ecx, -22
+    mov edx, 400
+    xor r8d, r8d
+    call make_font
+    mov [rel g_font_20], rax
+    mov ecx, -14
+    mov edx, 500
+    xor r8d, r8d
+    call make_font
+    mov [rel g_font_med_13], rax
+    mov ecx, -15
+    mov edx, 500
+    xor r8d, r8d
+    call make_font
+    mov [rel g_font_med_14], rax
+    mov ecx, -17
+    mov edx, 500
+    xor r8d, r8d
+    call make_font
+    mov [rel g_font_med_16], rax
+    mov ecx, -14
+    mov edx, 700
+    xor r8d, r8d
+    call make_font
+    mov [rel g_font_bold_13], rax
+    mov ecx, -17
+    mov edx, 700
+    xor r8d, r8d
+    call make_font
+    mov [rel g_font_bold_16], rax
+    mov ecx, -22
+    mov edx, 700
+    xor r8d, r8d
+    call make_font
+    mov [rel g_font_bold_20], rax
+    mov ecx, -14
+    mov edx, 400
+    mov r8d, 1
+    call make_font
+    mov [rel g_font_icon_14], rax
+    mov ecx, -16
+    mov edx, 400
+    mov r8d, 1
+    call make_font
+    mov [rel g_font_icon_16], rax
+    mov ecx, -18
+    mov edx, 400
+    mov r8d, 1
+    call make_font
+    mov [rel g_font_icon_18], rax
+    mov ecx, -20
+    mov edx, 400
+    mov r8d, 1
+    call make_font
+    mov [rel g_font_icon_20], rax
+    add rsp, 0x28
+    ret
+
+
+make_font:
+    ; rcx = height (negative), edx = weight, r8d = icon flag
+    sub rsp, 0x78
+    mov [rsp+0x20], rdx          ; weight
+    mov qword [rsp+0x28], 0      ; italic
+    mov qword [rsp+0x30], 0      ; underline
+    mov qword [rsp+0x38], 0      ; strikeout
+    mov qword [rsp+0x40], 1      ; DEFAULT_CHARSET
+    mov qword [rsp+0x48], 0      ; out precision
+    mov qword [rsp+0x50], 0      ; clip precision
+    mov qword [rsp+0x58], CLEARTYPE_QUALITY
+    mov qword [rsp+0x60], 0      ; pitch
+    test r8d, r8d
+    jnz .no_scale
+    mov eax, ecx
+    imul eax, [rel g_settings_ui_scale]
+    cdq
+    mov ecx, 100
+    idiv ecx
+    mov ecx, eax
+.no_scale:
+    lea rax, [rel g_ui_face]
+    test r8d, r8d
+    jz .face
+    lea rax, [rel s_font_icons]
+.face:
+    mov [rsp+0x68], rax
+    mov ecx, ecx
+    xor edx, edx
+    xor r8d, r8d
+    xor r9d, r9d
+    call [__imp_CreateFontW]
+    add rsp, 0x78
+    ret
+
+reload_ui_fonts:
+    sub rsp, 0x38
+    lea rax, [rel font_slots]
+    mov [rsp+0x20], rax
+.delete_loop:
+    mov rdx, [rsp+0x20]
+    mov rax, [rdx]
+    test rax, rax
+    jz .deleted
+    mov ecx, [rax]
+    test ecx, ecx
+    jz .next
+    call [__imp_DeleteObject]
+    mov rdx, [rsp+0x20]
+    mov rax, [rdx]
+    mov dword [rax], 0
+.next:
+    add qword [rsp+0x20], 8
+    jmp .delete_loop
+.deleted:
+    call load_fonts
+%if ENABLE_DESKTOP_LYRICS
+    call desktop_lyrics_refresh
+%endif
+    add rsp, 0x38
+    ret
+
+; ============================================================
+; 基础绘制
+; ============================================================
+; 实心刷缓存：ecx=颜色，返回 rax=HBRUSH（同色复用，最多缓存 64 种）
+; 实心刷缓存：ecx=颜色，返回 rax=HBRUSH；哈希直达 + 线性探测，最多缓存 64 种
+get_solid_brush:
+    sub rsp, 0x38
+    mov [rsp+0x20], ecx
+    mov eax, ecx
+    mov edx, ecx
+    shr edx, 11
+    xor eax, edx
+    and eax, 63
+    mov [rsp+0x24], eax
+    lea r8, [rel g_brush_hash_col]
+    lea r9, [rel g_brush_hash_slot]
+    mov r10d, 64
+.probe:
+    mov edx, [r8+rax*4]
+    test edx, edx
+    jz .create
+    dec edx
+    cmp edx, ecx
+    je .hit
+    inc eax
+    and eax, 63
+    dec r10d
+    jnz .probe
+    jmp .create
+.hit:
+    mov edx, [r9+rax*4]
+    lea r8, [rel g_brush_cache_hnd]
+    mov rax, [r8+rdx*8]
+    add rsp, 0x38
+    ret
+.create:
+    mov ecx, [rsp+0x20]
+    call [__imp_CreateSolidBrush]
+    mov edx, [rel g_brush_cache_count]
+    cmp edx, 64
+    jge .done
+    lea r8, [rel g_brush_cache_col]
+    mov ecx, [rsp+0x20]
+    mov [r8+rdx*4], ecx
+    lea r9, [rel g_brush_cache_hnd]
+    mov [r9+rdx*8], rax
+    mov r10d, [rsp+0x20]
+    inc r10d
+    mov ecx, [rsp+0x24]
+    lea r8, [rel g_brush_hash_col]
+    mov [r8+rcx*4], r10d
+    lea r9, [rel g_brush_hash_slot]
+    mov [r9+rcx*4], edx
+    inc dword [rel g_brush_cache_count]
+.done:
+    add rsp, 0x38
+    ret
+
+; 实线笔缓存：ecx=颜色，返回 rax=HPEN（1px，最多缓存 32 种）
+get_solid_pen:
+    sub rsp, 0x38
+    mov [rsp+0x20], ecx
+    mov eax, ecx
+    mov edx, ecx
+    shr edx, 11
+    xor eax, edx
+    and eax, 31
+    mov [rsp+0x24], eax
+    lea r8, [rel g_pen_hash_col]
+    lea r9, [rel g_pen_hash_slot]
+    mov r10d, 32
+.probe:
+    mov edx, [r8+rax*4]
+    test edx, edx
+    jz .create
+    dec edx
+    cmp edx, ecx
+    je .hit
+    inc eax
+    and eax, 31
+    dec r10d
+    jnz .probe
+    jmp .create
+.hit:
+    mov edx, [r9+rax*4]
+    lea r8, [rel g_pen_cache_hnd]
+    mov rax, [r8+rdx*8]
+    add rsp, 0x38
+    ret
+.create:
+    xor ecx, ecx
+    mov edx, 1
+    mov r8d, [rsp+0x20]
+    call [__imp_CreatePen]
+    mov edx, [rel g_pen_cache_count]
+    cmp edx, 32
+    jge .done
+    lea r8, [rel g_pen_cache_col]
+    mov ecx, [rsp+0x20]
+    mov [r8+rdx*4], ecx
+    lea r9, [rel g_pen_cache_hnd]
+    mov [r9+rdx*8], rax
+    mov r10d, [rsp+0x20]
+    inc r10d
+    mov ecx, [rsp+0x24]
+    lea r8, [rel g_pen_hash_col]
+    mov [r8+rcx*4], r10d
+    lea r9, [rel g_pen_hash_slot]
+    mov [r9+rcx*4], edx
+    inc dword [rel g_pen_cache_count]
+.done:
+    add rsp, 0x38
+    ret
+
+fill_rect:
+    ; rcx=x, edx=y, r8d=w, r9d=h, r10d=color
+    sub rsp, 0x48
+    mov [rsp+0x20], ecx
+    mov [rsp+0x24], edx
+    add ecx, r8d
+    mov [rsp+0x28], ecx
+    add edx, r9d
+    mov [rsp+0x2C], edx
+    mov [rsp+0x30], r10d
+    mov rax, [rel g_draw_dc]
+    mov [rsp+0x38], rax
+    mov ecx, [rsp+0x30]
+    call get_solid_brush
+    mov rcx, [rsp+0x38]
+    lea rdx, [rsp+0x20]
+    mov r8, rax
+    call [__imp_FillRect]
+    add rsp, 0x48
+    ret
+
+
+text_line:
+    ; rcx = text, edx = x, r8d = y, r9d = w; style in globals
+    sub rsp, 0x58
+    mov [rsp+0x48], rcx
+    mov rax, [rel g_draw_dc]
+    mov [rsp+0x28], rax
+    mov [rsp+0x38], edx
+    mov [rsp+0x3C], r8d
+    add edx, r9d
+    add r8d, [rel g_txt_h]
+    mov [rsp+0x40], edx
+    mov [rsp+0x44], r8d
+    mov eax, [rel g_txt_flags]
+    mov [rsp+0x20], eax
+    mov rdx, [rel g_txt_font]
+    cmp rdx, [rel g_txt_sel_font]
+    je .font_ok
+    mov rcx, [rsp+0x28]
+    call [__imp_SelectObject]
+    mov rax, [rel g_txt_font]
+    mov [rel g_txt_sel_font], rax
+.font_ok:
+    mov eax, [rel g_txt_color]
+    cmp eax, [rel g_txt_sel_color]
+    je .color_ok
+    mov rcx, [rsp+0x28]
+    mov edx, eax
+    call [__imp_SetTextColor]
+    mov eax, [rel g_txt_color]
+    mov [rel g_txt_sel_color], eax
+.color_ok:
+    cmp dword [rel g_txt_sel_bk], TRANSPARENT
+    je .bk_ok
+    mov rcx, [rsp+0x28]
+    mov edx, TRANSPARENT
+    call [__imp_SetBkMode]
+    mov dword [rel g_txt_sel_bk], TRANSPARENT
+.bk_ok:
+    mov rcx, [rsp+0x28]
+    mov rdx, [rsp+0x48]
+    mov r8d, -1
+    lea r9, [rsp+0x38]
+    mov eax, [rsp+0x20]
+    mov [rsp+0x20], eax
+    call [__imp_DrawTextW]
+    add rsp, 0x58
+    ret
+
+; ============================================================
+; 窗口过程
+; ============================================================
+format_time:
+    ; ecx = tenths, rdx = UTF-16 output buffer
+    push rbx
+    mov r8, rdx
+    mov eax, ecx
+    xor edx, edx
+    mov ebx, 10
+    div ebx
+    xor edx, edx
+    mov ebx, 60
+    div ebx
+    mov r9d, edx
+    xor edx, edx
+    mov ebx, 10
+    div ebx
+    test eax, eax
+    jz .min_ones
+    add al, '0'
+    mov [r8], ax
+    add r8, 2
+.min_ones:
+    add dl, '0'
+    mov [r8], dx
+    add r8, 2
+    mov word [r8], ':'
+    add r8, 2
+    mov eax, r9d
+    xor edx, edx
+    mov ebx, 10
+    div ebx
+    add al, '0'
+    mov [r8], ax
+    add r8, 2
+    add dl, '0'
+    mov [r8], dx
+    add r8, 2
+    mov word [r8], 0
+    pop rbx
+    ret
+
+current_track:
+    mov eax, [rel g_current]
+    imul eax, eax, TRACK_SIZE
+    cdqe
+    lea rdx, [rel g_tracks]
+    add rax, rdx
+    ret
+
+
+WndProc:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 0x40
+    mov r12, rcx
+    mov r13d, edx
+    mov r14, r8
+    mov r15, r9
+
+    cmp r13d, WM_NCCALCSIZE
+    je .nccalc
+    cmp r13d, WM_NCHITTEST
+    je .nchit
+    cmp r13d, WM_GETMINMAXINFO
+    je .minmax
+    cmp r13d, WM_DPICHANGED
+    je .dpichanged
+    cmp r13d, WM_ERASEBKGND
+    je .erase
+    cmp r13d, WM_SIZE
+    je .size
+    cmp r13d, WM_PAINT
+    je .paint
+    cmp r13d, WM_MOUSEMOVE
+    je .mousemove
+    cmp r13d, WM_MOUSEWHEEL
+    je .mousewheel
+    cmp r13d, WM_COMMAND
+    je .command
+    cmp r13d, WM_MOUSELEAVE
+    je .mouseleave
+    cmp r13d, WM_LBUTTONDOWN
+    je .lclick
+    cmp r13d, WM_LBUTTONUP
+    je .lbuttonup
+    cmp r13d, WM_RBUTTONDOWN
+    je .rclick
+    cmp r13d, WM_LBUTTONDBLCLK
+    je .ldblclick
+    cmp r13d, WM_TIMER
+    je .timer
+    cmp r13d, WM_SETTINGCHANGE
+    je .settingchange
+    cmp r13d, WM_CHAR
+    je .char
+    cmp r13d, WM_PASTE
+    je .paste
+    cmp r13d, WM_DROPFILES
+    je .dropfiles
+    cmp r13d, WM_IME_CHAR
+    je .char
+    cmp r13d, WM_IME_STARTCOMPOSITION
+    je .ime_start
+    cmp r13d, WM_IME_COMPOSITION
+    je .ime_comp
+    cmp r13d, WM_IME_ENDCOMPOSITION
+    je .ime_end
+    cmp r13d, WM_IME_SETCONTEXT
+    je .ime_setcontext
+    cmp r13d, WM_KEYDOWN
+    je .keydown
+    cmp r13d, WM_APPCOMMAND
+    je .appcommand
+    cmp r13d, WM_HOTKEY
+    je .hotkey
+    cmp r13d, TRAY_CALLBACK
+    je .tray_msg
+    cmp r13d, WM_SMTC_BUTTON
+    je .smtc_button
+    cmp r13d, WM_QUERYENDSESSION
+    je .queryendsession
+    cmp r13d, WM_ENDSESSION
+    je .endsession
+    cmp r13d, WM_CLOSE
+    je .close
+    cmp r13d, WM_DESTROY
+    je .destroy
+    jmp .def
+
+.nccalc:
+    test r14d, r14d
+    jz .nccalc_zero
+    mov rcx, r12
+    call [__imp_IsZoomed]
+    test eax, eax
+    jz .nccalc_zero
+    mov ecx, 32
+    call [__imp_GetSystemMetrics]
+    mov ebx, eax
+    mov ecx, 92
+    call [__imp_GetSystemMetrics]
+    add ebx, eax
+    add dword [r15], ebx
+    add dword [r15+4], ebx
+    sub dword [r15+8], ebx
+    sub dword [r15+12], ebx
+.nccalc_zero:
+    xor eax, eax
+    jmp .ret
+.nchit:
+    call hit_test
+    jmp .ret
+.minmax:
+    mov ecx, MIN_WIN_W
+    call dpi_scale_value
+    mov r10d, eax
+    mov ecx, MIN_WIN_H
+    call dpi_scale_value
+    mov r11d, eax
+    mov rax, r15
+    mov [rax+24], r10d
+    mov [rax+28], r11d
+    xor eax, eax
+    jmp .ret
+.dpichanged:
+    cmp dword [rel g_dpi_override], 0
+    jne .dpichanged_done
+    mov eax, r14d
+    and eax, 0xFFFF
+    cmp eax, 48
+    jb .dpichanged_rect
+    cmp eax, 480
+    ja .dpichanged_rect
+    mov [rel g_dpi], eax
+.dpichanged_rect:
+    mov rcx, r12
+    xor edx, edx
+    mov r8d, [r15]
+    mov r9d, [r15+4]
+    mov eax, [r15+8]
+    sub eax, [r15]
+    mov [rsp+0x20], eax
+    mov eax, [r15+12]
+    sub eax, [r15+4]
+    mov [rsp+0x28], eax
+    mov qword [rsp+0x30], 0x14
+    call [__imp_SetWindowPos]
+.dpichanged_done:
+    call client_metrics_refresh
+    call layout_update
+    mov rcx, r12
+    xor edx, edx
+    xor r8d, r8d
+    call [__imp_InvalidateRect]
+    xor eax, eax
+    jmp .ret
+.erase:
+    mov eax, 1
+    jmp .ret
+.size:
+    cmp r14d, 1
+    jne .size_layout
+    call paint_buffer_free
+    xor eax, eax
+    jmp .ret
+.size_layout:
+    call client_metrics_refresh
+    call layout_update
+    mov rcx, r12
+    xor edx, edx
+    xor r8d, r8d
+    call [__imp_InvalidateRect]
+    xor eax, eax
+    jmp .ret
+.paint:
+    call paint_root
+    xor eax, eax
+    jmp .ret
+.mousemove:
+    call mouse_move
+    xor eax, eax
+    jmp .ret
+.mousewheel:
+    call mouse_wheel
+    xor eax, eax
+    jmp .ret
+.command:
+    movzx ecx, r14w
+    call handle_menu_command
+    xor eax, eax
+    jmp .ret
+.mouseleave:
+    cmp dword [rel g_hover_btn], -1
+    je .ml_rows
+    xor ecx, ecx
+    xor edx, edx
+    mov r8d, [rel g_clientW]
+    mov r9d, TITLEBAR_H
+    call invalidate_rect
+.ml_rows:
+    mov ecx, [rel g_hover_row]
+    call invalidate_track_row
+    mov dword [rel g_hover_btn], -1
+    mov dword [rel g_hover_row], -1
+    mov dword [rel g_mouse_tracked], 0
+    xor eax, eax
+    jmp .ret
+.lclick:
+    call left_click
+    xor eax, eax
+    jmp .ret
+.lbuttonup:
+    cmp dword [rel g_col_drag], 0
+    je .lbu_volume_check
+    mov dword [rel g_col_drag], 0
+    call [__imp_ReleaseCapture]
+    call settings_save
+    call invalidate_window
+    jmp .lbu_done
+.lbu_volume_check:
+    cmp dword [rel g_volume_drag], 0
+    je .lbu_seek_check
+    mov dword [rel g_volume_drag], 0
+    call [__imp_ReleaseCapture]
+    call invalidate_volume_region
+    jmp .lbu_done
+.lbu_seek_check:
+    cmp dword [rel g_seek_drag], 0
+    je .lbu_done
+    mov dword [rel g_seek_drag], 0
+    mov ecx, [rel g_bass_stream]
+    test ecx, ecx
+    jz .lbu_seek_release
+    call bass_seek_handle_to_tenths
+.lbu_seek_release:
+    call [__imp_ReleaseCapture]
+    call invalidate_window
+.lbu_done:
+    xor eax, eax
+    jmp .ret
+.rclick:
+    movsx ecx, r15w
+    call dpi_unscale_value
+    mov r10d, eax
+    mov eax, r15d
+    sar eax, 16
+    movsx ecx, ax
+    call dpi_unscale_value
+    mov edx, eax
+    mov ecx, r10d
+    call right_click
+    xor eax, eax
+    jmp .ret
+.ldblclick:
+    call left_dblclick
+    xor eax, eax
+    jmp .ret
+.timer:
+    cmp r14d, 2
+    je .fade_timer
+    call on_timer
+    xor eax, eax
+    jmp .ret
+.fade_timer:
+    call on_fade_timer
+    xor eax, eax
+    jmp .ret
+.settingchange:
+    call theme_apply
+    mov rcx, r12
+    xor edx, edx
+    xor r8d, r8d
+    call [__imp_InvalidateRect]
+    xor eax, eax
+    jmp .ret
+.keydown:
+    cmp r14d, 0x1B
+    jne .key_ctrl_a
+    cmp dword [rel g_multi_select], 0
+    je .key_esc_normal
+    call batch_exit_mode
+    xor eax, eax
+    jmp .ret
+.key_esc_normal:
+    cmp dword [rel g_view], VIEW_SETTINGS
+    jne .def
+    cmp dword [rel g_search_active], 0
+    jne .def
+    call close_settings_page
+    xor eax, eax
+    jmp .ret
+.key_ctrl_a:
+    cmp r14d, 0x41
+    jne .key_space
+    cmp dword [rel g_multi_select], 0
+    je .key_space
+    call batch_select_all
+    xor eax, eax
+    jmp .ret
+.key_space:
+    cmp r14d, 0x20
+    jne .key_paste
+    cmp dword [rel g_search_active], 0
+    jne .def
+    call toggle_play_sim
+    call invalidate_window
+    xor eax, eax
+    jmp .ret
+.key_paste:
+    cmp r14d, 0x56
+    jne .def
+    cmp dword [rel g_search_active], 0
+    je .def
+    mov ecx, 0x11
+    call [__imp_GetKeyState]
+    test eax, 0x8000
+    jz .def
+    call search_paste
+    xor eax, eax
+    jmp .ret
+.char:
+    cmp r13d, WM_IME_CHAR
+    jne .char_call
+    mov word [rel g_ime_comp], 0
+.char_call:
+    mov ecx, r14d
+    call search_char
+    xor eax, eax
+    jmp .ret
+.paste:
+    call search_paste
+    xor eax, eax
+    jmp .ret
+.dropfiles:
+    mov rcx, r14
+    call handle_dropfiles
+    xor eax, eax
+    jmp .ret
+.ime_start:
+    call ime_composition_start
+    jmp .def
+.ime_comp:
+    mov ecx, r15d
+    call ime_composition_update
+    jmp .def
+.ime_end:
+    call ime_composition_end
+    jmp .def
+.ime_setcontext:
+    and r15d, 0x7FFFFFFF
+    jmp .def
+.appcommand:
+    mov eax, r15d
+    shr eax, 16
+    and eax, 0x0FFF
+    mov [rel g_dbg_last_appcommand], eax
+    inc dword [rel g_dbg_appcommand_count]
+    cmp eax, 49
+    je .ac_handle
+    cmp eax, 50
+    je .ac_handle
+    cmp eax, 46
+    je .ac_handle
+    cmp eax, 47
+    je .ac_handle
+    cmp eax, 11
+    jb .def
+    cmp eax, 14
+    ja .def
+    cmp dword [rel g_media_hotkeys_ok], 0
+    jne .ac_ignore
+.ac_handle:
+    mov ecx, eax
+    call media_execute
+    mov eax, 1
+    jmp .ret
+.ac_ignore:
+    xor eax, eax
+    jmp .ret
+.tray_msg:
+    mov ecx, r15d
+    call tray_callback
+    xor eax, eax
+    jmp .ret
+.smtc_button:
+    mov ecx, r14d
+    call smtc_handle_button
+    xor eax, eax
+    jmp .ret
+.hotkey:
+    mov eax, r14d
+    mov [rel g_dbg_last_hotkey], eax
+    inc dword [rel g_dbg_hotkey_count]
+    cmp eax, 1
+    je .hk_toggle
+    cmp eax, 2
+    je .hk_next
+    cmp eax, 3
+    je .hk_prev
+    cmp eax, 4
+    je .hk_stop
+    jmp .def
+.hk_toggle:
+    mov ecx, 14
+    jmp .hk_run
+.hk_next:
+    mov ecx, 11
+    jmp .hk_run
+.hk_prev:
+    mov ecx, 12
+    jmp .hk_run
+.hk_stop:
+    mov ecx, 13
+.hk_run:
+    call media_execute
+    xor eax, eax
+    jmp .ret
+.queryendsession:
+    mov eax, 1
+    jmp .ret
+.endsession:
+    cmp r14d, 0
+    je .endsession_done
+    ; 系统注销/关机：走正常销毁流程，确保设置/队列/历史落盘
+    mov dword [rel g_force_exit], 1
+    mov rcx, r12
+    call [__imp_DestroyWindow]
+.endsession_done:
+    xor eax, eax
+    jmp .ret
+.close:
+    cmp dword [rel g_force_exit], 0
+    jne .do_close
+    cmp dword [rel g_settings_close_to_tray], 0
+    je .do_close
+    cmp dword [rel g_tray_added], 0
+    je .do_close
+    call hide_to_tray
+    xor eax, eax
+    jmp .ret
+.do_close:
+    mov rcx, r12
+    call [__imp_DestroyWindow]
+    xor eax, eax
+    jmp .ret
+.destroy:
+    mov rcx, r12
+    mov edx, 1
+    call [__imp_KillTimer]
+%if ENABLE_DESKTOP_LYRICS
+    call desktop_lyrics_shutdown
+%endif
+    call smtc_shutdown
+    call settings_capture_window
+    call settings_capture_playback
+    call queue_flush_dirty
+    call settings_save
+    call history_save_file
+    call bass_shutdown
+    call gdiplus_shutdown
+    call tray_shutdown
+    call paint_buffer_free
+    call media_hotkeys_shutdown
+    xor ecx, ecx
+    call [__imp_PostQuitMessage]
+    xor eax, eax
+    jmp .ret
+.def:
+    mov rcx, r12
+    mov edx, r13d
+    mov r8, r14
+    mov r9, r15
+    call [__imp_DefWindowProcW]
+.ret:
+    add rsp, 0x40
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; ============================================================
+; 布局
+; ============================================================
+layout_update:
+    sub rsp, 0x28
+    mov eax, [rel g_clientW]
+    mov ecx, [rel g_clientH]
+    mov edx, 300
+    cmp eax, 1340
+    jge .have_panel
+    xor edx, edx
+.have_panel:
+    cmp dword [rel g_right_hidden], 0
+    je .panel_visible
+    xor edx, edx
+.panel_visible:
+    mov [rel g_rightW], edx
+    mov r9d, SIDEBAR_W
+    cmp dword [rel g_sidebar_hidden], 0
+    je .side_width_ok
+    xor r9d, r9d
+.side_width_ok:
+    mov [rel g_centerX], r9d
+    mov r8d, eax
+    sub r8d, r9d
+    sub r8d, edx
+    mov [rel g_centerW], r8d
+    mov r8d, eax
+    sub r8d, edx
+    mov [rel g_rightX], r8d
+    mov r8d, ecx
+    sub r8d, PLAYER_H
+    mov [rel g_playerY], r8d
+    mov [rel g_sidebarBottom], r8d
+    mov dword [rel g_toolbarY], TITLEBAR_H
+    mov dword [rel g_tableHeadY], TITLEBAR_H + TOOLBAR_H
+    mov dword [rel g_rowStartY], TITLEBAR_H + TOOLBAR_H + TABLE_HEAD_H
+    mov eax, [rel g_playerY]
+    sub eax, [rel g_rowStartY]
+    xor edx, edx
+    mov ecx, [rel g_row_h]
+    div ecx
+    mov [rel g_visible_rows], eax
+    mov ecx, [rel g_view_count]
+    sub ecx, eax
+    jns .max_scroll_ok
+    xor ecx, ecx
+.max_scroll_ok:
+    mov eax, [rel g_scroll_top]
+    cmp eax, ecx
+    jle .scroll_ok
+    mov [rel g_scroll_top], ecx
+.scroll_ok:
+    mov eax, [rel g_centerX]
+    add eax, [rel g_centerW]
+    sub eax, 14
+    sub eax, 54
+    mov [rel g_btn_import_x], eax
+    sub eax, 62
+    mov [rel g_btn_random_x], eax
+    sub eax, 94
+    mov [rel g_btn_playall_x], eax
+    sub eax, 72
+    sub eax, 140
+    mov [rel g_btn_sort_x], eax
+    sub eax, 66
+    mov [rel g_btn_multi_x], eax
+    ; 批量模式工具栏按钮位置（右对齐）
+    mov eax, [rel g_centerX]
+    add eax, [rel g_centerW]
+    sub eax, 14
+    sub eax, 58
+    mov [rel g_batch_done_x], eax
+    sub eax, 62
+    mov [rel g_batch_fav_x], eax
+    sub eax, 72
+    mov [rel g_batch_queue_x], eax
+    sub eax, 86
+    mov [rel g_batch_playlist_x], eax
+    sub eax, 86
+    mov [rel g_batch_all_x], eax
+    add rsp, 0x28
+    ret
+
+; ============================================================
+; 鼠标 / 计时器
+; ============================================================
+hit_test:
+    sub rsp, 0x38
+    movsx eax, r15w
+    mov [rsp+0x20], eax
+    mov eax, r15d
+    sar eax, 16
+    movsx eax, ax
+    mov [rsp+0x24], eax
+    mov rcx, [rel g_hwnd]
+    lea rdx, [rsp+0x20]
+    call [__imp_ScreenToClient]
+    mov ecx, [rsp+0x20]
+    call dpi_unscale_value
+    mov [rsp+0x20], eax
+    mov ecx, [rsp+0x24]
+    call dpi_unscale_value
+    mov [rsp+0x24], eax
+    mov eax, [rsp+0x20]
+    mov ecx, [rsp+0x24]
+    mov [rsp+0x28], eax
+    mov [rsp+0x2C], ecx
+    mov rcx, [rel g_hwnd]
+    call [__imp_IsZoomed]
+    test eax, eax
+    jnz .not_resize
+    mov eax, [rsp+0x28]
+    mov ecx, [rsp+0x2C]
+    mov r9d, [rel g_clientW]
+    mov r10d, [rel g_clientH]
+    ; 顶部
+    cmp ecx, 6
+    jae .edge_side
+    cmp eax, 6
+    jb .ht_topleft
+    mov r11d, r9d
+    sub r11d, 6
+    cmp eax, r11d
+    jge .ht_topright
+    mov eax, 12
+    jmp .done
+.ht_topleft:
+    mov eax, 13
+    jmp .done
+.ht_topright:
+    mov eax, 14
+    jmp .done
+.edge_side:
+    ; 底部
+    mov r11d, r10d
+    sub r11d, 6
+    cmp ecx, r11d
+    jl .edge_lr
+    cmp eax, 6
+    jb .ht_bottomleft
+    mov r11d, r9d
+    sub r11d, 6
+    cmp eax, r11d
+    jge .ht_bottomright
+    mov eax, 15
+    jmp .done
+.ht_bottomleft:
+    mov eax, 16
+    jmp .done
+.ht_bottomright:
+    mov eax, 17
+    jmp .done
+.edge_lr:
+    cmp eax, 6
+    jb .ht_left
+    mov r11d, r9d
+    sub r11d, 6
+    cmp eax, r11d
+    jge .ht_right
+    jmp .not_resize
+.ht_left:
+    mov eax, 10
+    jmp .done
+.ht_right:
+    mov eax, 11
+    jmp .done
+.not_resize:
+    mov eax, [rsp+0x28]
+    mov ecx, [rsp+0x2C]
+    mov r9d, [rel g_clientW]
+    cmp ecx, TITLEBAR_H
+    jae .client
+    ; 关闭 / 最大化 / 最小化按钮
+    mov r10d, r9d
+    sub r10d, CAPTION_BTN_W*3
+    cmp eax, r10d
+    jge .client
+    ; 搜索框
+    mov r10d, r9d
+    shr r10d, 1
+    sub r10d, 180
+    cmp eax, r10d
+    jl .menu
+    add r10d, 360
+    cmp eax, r10d
+    jle .client
+.menu:
+    cmp eax, 124
+    jl .caption
+    cmp eax, 362
+    jle .client
+.caption:
+    mov eax, 2
+    jmp .done
+.client:
+    mov eax, 1
+.done:
+    add rsp, 0x38
+    ret
+
+
+; ecx=x, edx=y；命中表头列分隔线时开始拖动并返回 1
+col_resize_begin:
+    sub rsp, 0x28
+    cmp dword [rel g_view], VIEW_SETTINGS
+    je .no
+    cmp edx, [rel g_tableHeadY]
+    jl .no
+    mov r8d, [rel g_tableHeadY]
+    add r8d, TABLE_HEAD_H
+    cmp edx, r8d
+    jge .no
+    cmp ecx, [rel g_centerX]
+    jl .no
+    mov r8d, [rel g_centerX]
+    add r8d, [rel g_centerW]
+    cmp ecx, r8d
+    jge .no
+    mov r8d, [rel g_col_album_x]
+    mov r9d, ecx
+    sub r9d, r8d
+    cmp r9d, -4
+    jl .try_album
+    cmp r9d, 4
+    jg .try_album
+    mov dword [rel g_col_drag], 1
+    mov eax, [rel g_col_artist_x]
+    mov [rel g_col_drag_left], eax
+    jmp .begin
+.try_album:
+    mov r8d, [rel g_col_duration_x]
+    mov r9d, ecx
+    sub r9d, r8d
+    cmp r9d, -4
+    jl .try_duration
+    cmp r9d, 4
+    jg .try_duration
+    mov dword [rel g_col_drag], 2
+    mov eax, [rel g_col_album_x]
+    mov [rel g_col_drag_left], eax
+    jmp .begin
+.try_duration:
+    mov r8d, [rel g_col_format_x]
+    mov r9d, ecx
+    sub r9d, r8d
+    cmp r9d, -4
+    jl .no
+    cmp r9d, 4
+    jg .no
+    mov dword [rel g_col_drag], 3
+    mov eax, [rel g_col_duration_x]
+    mov [rel g_col_drag_left], eax
+    jmp .begin
+.begin:
+    mov rcx, [rel g_hwnd]
+    call [__imp_SetCapture]
+    mov eax, 1
+    add rsp, 0x28
+    ret
+.no:
+    xor eax, eax
+    add rsp, 0x28
+    ret
+
+; ecx=鼠标当前 x；更新正在拖动的列宽
+col_drag_update:
+    sub rsp, 0x58
+    mov eax, [rel g_col_drag]
+    test eax, eax
+    jz .done
+    mov edx, ecx
+    sub edx, [rel g_col_drag_left]
+    mov [rsp+0x20], edx
+    cmp eax, 1
+    je .pair1
+    cmp eax, 2
+    je .pair2
+    cmp eax, 3
+    je .pair3
+    jmp .done
+.pair1:
+    lea r9, [rel g_col_artist_w]
+    lea r10, [rel g_col_album_w]
+    mov r8d, [r9]
+    add r8d, [r10]
+    mov eax, 80
+    mov ecx, r8d
+    sub ecx, 320
+    cmp ecx, eax
+    jle .pair1_lower
+    mov eax, ecx
+.pair1_lower:
+    mov ecx, 320
+    mov edx, r8d
+    sub edx, 80
+    cmp edx, ecx
+    jge .pair1_upper
+    mov ecx, edx
+.pair1_upper:
+    jmp .set
+.pair2:
+    lea r9, [rel g_col_album_w]
+    lea r10, [rel g_col_duration_w]
+    mov r8d, [r9]
+    add r8d, [r10]
+    mov eax, 80
+    mov ecx, r8d
+    sub ecx, 120
+    cmp ecx, eax
+    jle .pair2_lower
+    mov eax, ecx
+.pair2_lower:
+    mov ecx, 320
+    mov edx, r8d
+    sub edx, 40
+    cmp edx, ecx
+    jge .pair2_upper
+    mov ecx, edx
+.pair2_upper:
+    jmp .set
+.pair3:
+    lea r9, [rel g_col_duration_w]
+    lea r10, [rel g_col_format_w]
+    mov r8d, [r9]
+    add r8d, [r10]
+    mov eax, 40
+    mov ecx, r8d
+    sub ecx, 180
+    cmp ecx, eax
+    jle .pair3_lower
+    mov eax, ecx
+.pair3_lower:
+    mov ecx, 120
+    mov edx, r8d
+    sub edx, 50
+    cmp edx, ecx
+    jge .pair3_upper
+    mov ecx, edx
+.pair3_upper:
+    jmp .set
+.set:
+    mov [rsp+0x24], r8d
+    mov [rsp+0x28], r9
+    mov [rsp+0x30], r10
+    mov [rsp+0x38], eax
+    mov [rsp+0x3C], ecx
+.apply:
+    mov eax, [rsp+0x38]
+    mov ecx, [rsp+0x3C]
+    cmp eax, ecx
+    jg .done
+    mov edx, [rsp+0x20]
+    cmp edx, eax
+    jge .lower_ok
+    mov edx, eax
+.lower_ok:
+    cmp edx, ecx
+    jle .upper_ok
+    mov edx, ecx
+.upper_ok:
+    mov r9, [rsp+0x28]
+    mov [r9], edx
+    mov eax, [rsp+0x24]
+    sub eax, edx
+    mov r10, [rsp+0x30]
+    mov [r10], eax
+    call invalidate_columns_region
+.done:
+    add rsp, 0x58
+    ret
+
+mouse_move:
+    sub rsp, 0x38
+    movsx eax, r15w
+    mov [rsp+0x20], eax
+    mov eax, r15d
+    sar eax, 16
+    movsx eax, ax
+    mov [rsp+0x24], eax
+    mov ecx, [rsp+0x20]
+    call dpi_unscale_value
+    mov [rsp+0x20], eax
+    mov ecx, [rsp+0x24]
+    call dpi_unscale_value
+    mov [rsp+0x24], eax
+    cmp dword [rel g_col_drag], 0
+    je .check_volume_drag
+    mov ecx, [rsp+0x20]
+    call col_drag_update
+    jmp .done
+.check_volume_drag:
+    cmp dword [rel g_volume_drag], 0
+    je .check_seek_drag
+    mov ecx, [rsp+0x20]
+    call volume_set_from_x
+    jmp .done
+.check_seek_drag:
+    cmp dword [rel g_seek_drag], 0
+    je .normal_hover
+    mov ecx, [rsp+0x20]
+    call seek_preview_from_x
+    jmp .done
+.normal_hover:
+    mov dword [rsp+0x28], -1      ; new hover button
+    mov dword [rsp+0x2C], -1      ; new hover row
+    mov eax, [rsp+0x20]
+    mov ecx, [rsp+0x24]
+    cmp ecx, TITLEBAR_H
+    jae .check_rows
+    mov r8d, [rel g_clientW]
+    sub r8d, eax
+    cmp r8d, CAPTION_BTN_W*3
+    jg .hover_done
+    mov edx, 2
+    cmp r8d, CAPTION_BTN_W
+    jle .btn_set
+    mov edx, 1
+    cmp r8d, CAPTION_BTN_W*2
+    jle .btn_set
+    xor edx, edx
+.btn_set:
+    mov [rsp+0x28], edx
+    jmp .hover_done
+.check_rows:
+    cmp eax, [rel g_centerX]
+    jl .hover_done
+    mov r8d, [rel g_centerX]
+    add r8d, [rel g_centerW]
+    cmp eax, r8d
+    jge .hover_done
+    cmp ecx, [rel g_rowStartY]
+    jl .hover_done
+    mov eax, ecx
+    sub eax, [rel g_rowStartY]
+    xor edx, edx
+    mov r8d, [rel g_row_h]
+    div r8d
+    cmp eax, [rel g_visible_rows]
+    jge .hover_done
+    add eax, [rel g_scroll_top]
+    cmp eax, [rel g_view_count]
+    jge .hover_done
+    lea rdx, [rel g_view_order]
+    mov eax, [rdx+rax*4]
+    mov [rsp+0x2C], eax
+.hover_done:
+    mov eax, [rsp+0x28]
+    cmp eax, [rel g_hover_btn]
+    jne .changed
+    mov eax, [rsp+0x2C]
+    cmp eax, [rel g_hover_row]
+    je .no_change
+.changed:
+    mov edx, [rsp+0x28]
+    cmp edx, [rel g_hover_btn]
+    je .chk_row
+    test edx, edx
+    jns .invalidate_titlebar
+    mov eax, [rel g_hover_btn]
+    test eax, eax
+    js .chk_row
+.invalidate_titlebar:
+    xor ecx, ecx
+    xor edx, edx
+    mov r8d, [rel g_clientW]
+    mov r9d, TITLEBAR_H
+    call invalidate_rect
+.chk_row:
+    mov eax, [rsp+0x2C]
+    cmp eax, [rel g_hover_row]
+    je .apply_hover
+    mov ecx, [rel g_hover_row]
+    call invalidate_track_row
+    mov ecx, [rsp+0x2C]
+    call invalidate_track_row
+.apply_hover:
+    mov eax, [rsp+0x28]
+    mov [rel g_hover_btn], eax
+    mov eax, [rsp+0x2C]
+    mov [rel g_hover_row], eax
+.no_change:
+    cmp dword [rel g_mouse_tracked], 0
+    jne .done
+    mov dword [rel g_tme], 24
+    mov dword [rel g_tme+4], TME_LEAVE
+    mov rax, [rel g_hwnd]
+    mov [rel g_tme+8], rax
+    mov dword [rel g_tme+16], -1
+    lea rcx, [rel g_tme]
+    call [__imp_TrackMouseEvent]
+    mov dword [rel g_mouse_tracked], 1
+.done:
+    add rsp, 0x38
+    ret
+
+
+left_click:
+    sub rsp, 0x48
+    movsx eax, r15w
+    mov [rsp+0x20], eax
+    mov eax, r15d
+    sar eax, 16
+    movsx eax, ax
+    mov [rsp+0x24], eax
+    mov ecx, [rsp+0x20]
+    call dpi_unscale_value
+    mov [rsp+0x20], eax
+    mov ecx, [rsp+0x24]
+    call dpi_unscale_value
+    mov [rsp+0x24], eax
+    mov dword [rel g_search_active], 0
+    mov ecx, [rsp+0x20]
+    mov edx, [rsp+0x24]
+    call col_resize_begin
+    test eax, eax
+    jnz .done
+    ; 标题栏按钮
+    mov ecx, [rsp+0x24]
+    cmp ecx, TITLEBAR_H
+    jae .not_titlebar
+    mov eax, [rsp+0x20]
+    mov edx, [rel g_clientW]
+    shr edx, 1
+    sub edx, 180
+    cmp eax, edx
+    jl .not_search_hit
+    add edx, 360
+    cmp eax, edx
+    jge .not_search_hit
+    cmp ecx, 7
+    jl .not_search_hit
+    cmp ecx, 35
+    jg .not_search_hit
+    mov edx, [rel g_clientW]
+    shr edx, 1
+    add edx, 180
+    sub edx, 64
+    cmp eax, edx
+    jl .search_clear_check
+    add edx, 28
+    cmp eax, edx
+    jl .search_history_click
+.search_clear_check:
+    mov edx, [rel g_clientW]
+    shr edx, 1
+    add edx, 180
+    sub edx, 32
+    cmp eax, edx
+    jl .search_focus
+    add edx, 28
+    cmp eax, edx
+    jge .search_focus
+    cmp dword [rel g_search_len], 0
+    je .search_focus
+    call search_clear_state
+    call search_refresh
+    jmp .done
+.search_history_click:
+    call show_search_history_menu
+    jmp .done
+.search_focus:
+    mov dword [rel g_search_active], 1
+    mov rcx, [rel g_hwnd]
+    call [__imp_SetFocus]
+    call invalidate_window
+    jmp .done
+.not_search_hit:
+    mov eax, [rsp+0x20]
+    cmp eax, 130
+    jl .top_buttons
+    cmp eax, 174
+    jl .menu_file
+    cmp eax, 210
+    jl .menu_play
+    cmp eax, 246
+    jl .menu_view
+    cmp eax, 282
+    jl .menu_help
+    cmp eax, 322
+    jl .menu_speed
+    cmp eax, 362
+    jl .menu_eq
+.top_buttons:
+    mov eax, [rsp+0x20]
+    mov edx, [rel g_clientW]
+    sub edx, eax
+    cmp edx, CAPTION_BTN_W
+    jle .close
+    cmp edx, CAPTION_BTN_W*2
+    jle .maximize
+    cmp edx, CAPTION_BTN_W*3
+    jle .minimize
+    jmp .done
+.close:
+    mov rcx, [rel g_hwnd]
+    mov edx, WM_CLOSE
+    xor r8d, r8d
+    xor r9d, r9d
+    call [__imp_PostMessageW]
+    jmp .done
+.maximize:
+    mov rcx, [rel g_hwnd]
+    call [__imp_IsZoomed]
+    test eax, eax
+    jnz .restore
+    mov rcx, [rel g_hwnd]
+    mov edx, SW_MAXIMIZE
+    call [__imp_ShowWindow]
+    jmp .done
+.restore:
+    mov rcx, [rel g_hwnd]
+    mov edx, SW_RESTORE
+    call [__imp_ShowWindow]
+    jmp .done
+.minimize:
+    mov rcx, [rel g_hwnd]
+    mov edx, SW_MINIMIZE
+    call [__imp_ShowWindow]
+    jmp .done
+.menu_file:
+    xor ecx, ecx
+    call show_title_menu
+    jmp .done
+.menu_play:
+    mov ecx, 1
+    call show_title_menu
+    jmp .done
+.menu_view:
+    mov ecx, 2
+    call show_title_menu
+    jmp .done
+.menu_help:
+    mov ecx, 3
+    call show_title_menu
+    jmp .done
+.menu_speed:
+    mov ecx, 4
+    call show_title_menu
+    jmp .done
+.menu_eq:
+    mov ecx, 5
+    call show_title_menu
+    jmp .done
+
+.not_titlebar:
+    mov eax, [rsp+0x20]
+    mov ecx, [rsp+0x24]
+    cmp dword [rel g_view], VIEW_SETTINGS
+    jne .not_settings_view
+    cmp dword [rel g_sidebar_hidden], 0
+    jne .settings_page_click
+    cmp eax, SIDEBAR_W
+    jl .not_settings_view
+.settings_page_click:
+    cmp ecx, [rel g_playerY]
+    jge .not_settings_view
+    mov ecx, [rsp+0x20]
+    mov edx, [rsp+0x24]
+    call settings_click
+    jmp .done
+.not_settings_view:
+    cmp dword [rel g_sidebar_hidden], 0
+    jne .check_right_panel
+    ; 侧栏
+    cmp eax, SIDEBAR_W
+    jge .check_right_panel
+    cmp ecx, 69
+    jl .side_done
+    cmp ecx, 101
+    jl .side_all
+    cmp ecx, 102
+    jl .side_all
+    cmp ecx, 135
+    jl .side_recent
+    cmp ecx, 168
+    jl .side_fav
+    cmp ecx, 201
+    jl .side_queue
+    cmp ecx, 234
+    jl .side_history
+    jmp .side_done
+.side_all:
+    xor ecx, ecx
+    jmp .side_set
+.side_recent:
+    mov ecx, 1
+    jmp .side_set
+.side_fav:
+    mov ecx, 2
+    jmp .side_set
+.side_queue:
+    mov ecx, 3
+    jmp .side_set
+.side_history:
+    mov ecx, 4
+.side_set:
+    call set_view
+    jmp .done
+.side_done:
+    mov eax, [rsp+0x20]
+    mov ecx, [rsp+0x24]
+    cmp eax, SIDEBAR_W
+    jge .check_right_panel
+    cmp ecx, 279
+    jl .side_check_header_plus
+    cmp ecx, 310
+    jl .side_new_playlist
+    mov edx, [rel g_user_playlist_count]
+    test edx, edx
+    jz .side_check_settings
+    mov eax, edx
+    imul eax, 31
+    add eax, 310
+    cmp ecx, eax
+    jge .side_check_settings
+    mov eax, ecx
+    sub eax, 310
+    xor edx, edx
+    mov ecx, 31
+    div ecx
+    add eax, VIEW_USER_BASE
+    mov ecx, eax
+    call set_view
+    jmp .done
+.side_new_playlist:
+    call new_user_playlist
+    jmp .done
+.side_check_header_plus:
+    cmp ecx, 248
+    jl .side_check_settings
+    cmp ecx, 278
+    jg .side_check_settings
+    cmp eax, 190
+    jl .side_check_settings
+    call new_user_playlist
+    jmp .done
+.side_check_settings:
+    mov ecx, [rsp+0x24]
+    mov edx, [rel g_sidebarBottom]
+    sub edx, 46
+    cmp ecx, edx
+    jl .check_right_panel
+    add edx, 42
+    cmp ecx, edx
+    jg .check_right_panel
+    call open_settings_page
+    jmp .done
+    ; 右侧面板标签
+.check_right_panel:
+    mov eax, [rsp+0x20]
+    mov ecx, [rsp+0x24]
+    cmp dword [rel g_rightW], 0
+    je .right_done
+    cmp eax, [rel g_rightX]
+    jl .right_done
+    cmp ecx, TITLEBAR_H + 4
+    jl .right_done
+    cmp ecx, TITLEBAR_H + 34
+    jg .right_body
+    mov edx, [rel g_rightX]
+    add edx, [rel g_rightW]
+    sub edx, 36
+    cmp eax, edx
+    jge .right_close
+    mov edx, [rel g_rightX]
+    sub eax, edx
+    cmp eax, 14
+    jl .right_done
+    cmp eax, 54
+    jl .right_lyrics
+    cmp eax, 58
+    jl .right_done
+    cmp eax, 98
+    jl .right_queue
+    cmp eax, 102
+    jl .right_done
+    cmp eax, 142
+    jl .right_info
+    jmp .right_done
+.right_lyrics:
+    mov dword [rel g_panel_tab], 0
+    call invalidate_right_panel_region
+    jmp .done
+.right_queue:
+    mov dword [rel g_panel_tab], 1
+    call invalidate_right_panel_region
+    jmp .done
+.right_info:
+    mov dword [rel g_panel_tab], 2
+    call invalidate_right_panel_region
+    jmp .done
+.right_close:
+    call toggle_right_panel
+    jmp .done
+.right_body:
+    mov eax, [rsp+0x20]
+    mov ecx, [rsp+0x24]
+    cmp ecx, [rel g_playerY]
+    jge .right_done
+    cmp dword [rel g_panel_tab], 0
+    je .right_lyrics_body
+    cmp dword [rel g_panel_tab], 1
+    je .right_queue_body
+    ; 信息标签页按钮
+    mov edx, [rel g_playerY]
+    sub edx, 46
+    cmp ecx, edx
+    jl .right_done
+    add edx, 30
+    cmp ecx, edx
+    jge .right_done
+    mov eax, [rel g_rightW]
+    sub eax, 40
+    shr eax, 1
+    mov edx, [rel g_rightX]
+    add edx, 12
+    mov r8d, edx
+    add r8d, eax
+    mov eax, [rsp+0x20]
+    cmp eax, edx
+    jl .right_done
+    cmp eax, r8d
+    jl .info_edit_click
+    add r8d, 8
+    cmp eax, r8d
+    jl .right_done
+    mov eax, [rel g_rightW]
+    sub eax, 40
+    shr eax, 1
+    add r8d, eax
+    mov eax, [rsp+0x20]
+    cmp eax, r8d
+    jl .info_cover_click
+    jmp .right_done
+.info_edit_click:
+    mov ecx, [rel g_current]
+    call dialog_edit_metadata
+    jmp .done
+.info_cover_click:
+    mov ecx, [rel g_current]
+    call pick_cover_for_track
+    jmp .done
+.right_lyrics_body:
+    mov eax, [rsp+0x20]
+    mov edx, [rel g_rightX]
+    add edx, [rel g_rightW]
+    sub edx, 36
+    cmp eax, edx
+    jl .right_done
+    add edx, 28
+    cmp eax, edx
+    jge .right_done
+    mov eax, [rsp+0x24]
+    cmp eax, TITLEBAR_H + 42
+    jl .right_done
+    cmp eax, TITLEBAR_H + 66
+    jg .right_done
+    mov ecx, [rel g_current]
+    call dialog_edit_lyrics
+    jmp .done
+.right_queue_body:
+    mov eax, [rsp+0x24]
+    sub eax, TITLEBAR_H + 98
+    test eax, eax
+    js .right_done
+    xor edx, edx
+    mov ecx, 40
+    div ecx
+    mov r8d, eax
+    mov ecx, [rel g_playerY]
+    sub ecx, 8
+    sub ecx, TITLEBAR_H + 98
+    xor edx, edx
+    mov eax, ecx
+    mov ecx, 40
+    div ecx
+    cmp r8d, eax
+    jae .right_done
+    mov ecx, [rel g_queue_count]
+    sub ecx, eax
+    jns .q_start_ok
+    xor ecx, ecx
+.q_start_ok:
+    mov eax, r8d
+    add eax, ecx
+    cmp eax, [rel g_queue_count]
+    jae .right_done
+    lea rdx, [rel g_queue_order]
+    mov eax, [rdx+rax*4]
+    mov [rel g_current], eax
+    mov [rel g_selected], eax
+    mov dword [rel g_pos_tenths], 0
+    mov dword [rel g_playing], 1
+    call track_selected
+    call invalidate_window
+    jmp .done
+.right_done:
+    ; 空库引导按钮
+    cmp dword [rel g_view_count], 0
+    jne .empty_click_done
+    cmp dword [rel g_view], VIEW_USER_BASE
+    jae .empty_click_done
+    mov ecx, [rsp+0x20]
+    mov edx, [rsp+0x24]
+    lea r8, [rel g_empty_import_rect]
+    call settings_point_in_rect
+    test eax, eax
+    jz .empty_folder_check
+    mov ecx, CMD_OPEN
+    call handle_menu_command
+    jmp .done
+.empty_folder_check:
+    mov ecx, [rsp+0x20]
+    mov edx, [rsp+0x24]
+    lea r8, [rel g_empty_folder_rect]
+    call settings_point_in_rect
+    test eax, eax
+    jz .empty_click_done
+    mov ecx, CMD_IMPORT_FOLDER
+    call handle_menu_command
+    jmp .done
+.empty_click_done:
+    mov eax, [rsp+0x20]
+    mov ecx, [rsp+0x24]
+    ; 工具栏动作
+    cmp ecx, [rel g_toolbarY]
+    jl .tb_check_done
+    mov edx, [rel g_toolbarY]
+    add edx, TOOLBAR_H
+    cmp ecx, edx
+    jge .tb_check_done
+    cmp dword [rel g_multi_select], 0
+    jne .tb_batch_click
+    mov edx, [rel g_btn_import_x]
+    cmp eax, edx
+    jl .tb_playall_check
+    add edx, 54
+    cmp eax, edx
+    jl .tb_open
+.tb_playall_check:
+    mov edx, [rel g_btn_random_x]
+    cmp eax, edx
+    jl .tb_playall_check2
+    add edx, 54
+    cmp eax, edx
+    jl .tb_random
+.tb_playall_check2:
+    mov edx, [rel g_btn_playall_x]
+    cmp eax, edx
+    jl .tb_sort_check
+    add edx, 86
+    cmp eax, edx
+    jl .tb_playall
+    jmp .tb_check_done
+.tb_open:
+    call show_import_menu
+    jmp .done
+.tb_playall:
+    call play_view_all
+    jmp .done
+.tb_random:
+    call play_random
+    jmp .done
+.tb_sort_check:
+    mov eax, [rsp+0x20]
+    mov edx, [rel g_btn_sort_x]
+    cmp eax, edx
+    jl .tb_multi_check
+    add edx, 140
+    cmp eax, edx
+    jge .tb_multi_check
+    call show_sort_menu
+    jmp .done
+.tb_multi_check:
+    mov eax, [rsp+0x20]
+    mov edx, [rel g_btn_multi_x]
+    cmp eax, edx
+    jl .tb_check_done
+    add edx, 58
+    cmp eax, edx
+    jge .tb_check_done
+    call batch_toggle_mode
+    jmp .done
+.tb_batch_click:
+    mov eax, [rsp+0x20]
+    mov edx, [rel g_batch_all_x]
+    cmp eax, edx
+    jl .tb_batch_playlist_check
+    add edx, 78
+    cmp eax, edx
+    jl .tb_batch_all
+.tb_batch_playlist_check:
+    mov edx, [rel g_batch_playlist_x]
+    cmp eax, edx
+    jl .tb_batch_queue_check
+    add edx, 78
+    cmp eax, edx
+    jl .tb_batch_playlist
+.tb_batch_queue_check:
+    mov edx, [rel g_batch_queue_x]
+    cmp eax, edx
+    jl .tb_batch_fav_check
+    add edx, 64
+    cmp eax, edx
+    jl .tb_batch_queue
+.tb_batch_fav_check:
+    mov edx, [rel g_batch_fav_x]
+    cmp eax, edx
+    jl .tb_batch_done_check
+    add edx, 54
+    cmp eax, edx
+    jl .tb_batch_fav
+.tb_batch_done_check:
+    mov edx, [rel g_batch_done_x]
+    cmp eax, edx
+    jl .tb_check_done
+    add edx, 58
+    cmp eax, edx
+    jge .tb_check_done
+    call batch_exit_mode
+    jmp .done
+.tb_batch_all:
+    call batch_toggle_all
+    jmp .done
+.tb_batch_playlist:
+    mov eax, [rel g_view]
+    sub eax, VIEW_USER_BASE
+    js .tb_batch_playlist_add
+    cmp eax, [rel g_user_playlist_count]
+    jae .tb_batch_playlist_add
+    call batch_remove_from_playlist
+    jmp .done
+.tb_batch_playlist_add:
+    call show_batch_playlist_menu
+    jmp .done
+.tb_batch_queue:
+    cmp dword [rel g_view], VIEW_QUEUE
+    jne .tb_batch_queue_add
+    call batch_remove_from_queue
+    jmp .done
+.tb_batch_queue_add:
+    call batch_add_queue
+    jmp .done
+.tb_batch_fav:
+    call batch_add_favorites
+    jmp .done
+.tb_check_done:
+    ; 播放栏
+    cmp ecx, [rel g_playerY]
+    jge .player
+    ; 列表行
+    mov r8d, [rel g_centerX]
+    cmp eax, r8d
+    jl .done
+    add r8d, [rel g_centerW]
+    cmp eax, r8d
+    jge .done
+    cmp ecx, [rel g_rowStartY]
+    jl .done
+    mov r9d, [rel g_rowStartY]
+    mov eax, ecx
+    sub eax, r9d
+    xor edx, edx
+    mov r8d, [rel g_row_h]
+    div r8d
+    cmp eax, [rel g_visible_rows]
+    jge .done
+    add eax, [rel g_scroll_top]
+    cmp eax, [rel g_view_count]
+    jge .done
+    lea rdx, [rel g_view_order]
+    mov eax, [rdx+rax*4]
+    mov [rsp+0x28], eax
+    mov edx, [rel g_col_heart_x]
+    mov eax, [rsp+0x20]
+    cmp eax, edx
+    jl .row_check_more
+    add edx, 30
+    cmp eax, edx
+    jge .row_check_more
+    mov ecx, [rsp+0x28]
+    call toggle_favorite_index
+    call invalidate_window
+    jmp .done
+.row_check_more:
+    mov edx, [rel g_col_more_x]
+    mov eax, [rsp+0x20]
+    cmp eax, edx
+    jl .row_select
+    add edx, 30
+    cmp eax, edx
+    jge .row_select
+    mov eax, [rsp+0x28]
+    mov [rel g_ctx_track], eax
+    call show_track_menu
+    jmp .done
+.row_select:
+    mov eax, [rsp+0x28]
+    cmp dword [rel g_multi_select], 0
+    je .row_play_track
+    lea r8, [rel g_checked_tracks]
+    xor byte [r8+rax], 1
+    mov ecx, eax
+    call invalidate_track_row
+    jmp .done
+.row_play_track:
+    mov [rel g_current], eax
+    mov [rel g_selected], eax
+    mov dword [rel g_pos_tenths], 0
+    call track_selected
+    call invalidate_window
+    jmp .done
+
+.player:
+    ; 播放条右侧图标
+    mov eax, [rsp+0x20]
+    mov ecx, [rsp+0x24]
+    mov r8d, [rel g_playerY]
+    add r8d, 8
+    cmp ecx, r8d
+    jl .player_controls
+    add r8d, 48
+    cmp ecx, r8d
+    jg .player_controls
+    mov edx, [rel g_clientW]
+    sub edx, eax
+    cmp edx, 37
+    jl .player_expand_click
+    cmp edx, 69
+    jl .player_sidebar_click
+    cmp edx, 101
+    jl .player_lyrics_click
+    cmp edx, 133
+    jl .player_volume_click
+    cmp edx, 150
+    jl .player_controls
+    cmp edx, 242
+    jge .player_controls
+    mov ecx, [rsp+0x20]
+    call volume_set_from_x
+    mov dword [rel g_volume_drag], 1
+    mov rcx, [rel g_hwnd]
+    call [__imp_SetCapture]
+    call invalidate_window
+    jmp .done
+.player_expand_click:
+    call toggle_maximize
+    jmp .done
+.player_lyrics_click:
+    call toggle_right_panel
+    jmp .done
+.player_sidebar_click:
+    call toggle_sidebar
+    jmp .done
+.player_volume_click:
+    call toggle_mute
+    call invalidate_window
+    jmp .done
+.player_controls:
+    ; 进度条点击跳转
+    mov eax, [rsp+0x20]
+    mov ecx, [rsp+0x24]
+    mov edx, [rel g_clientW]
+    shr edx, 1
+    sub edx, 210
+    cmp eax, edx
+    jl .player_shuffle_check
+    add edx, 420
+    cmp eax, edx
+    jge .player_shuffle_check
+    mov edx, [rel g_playerY]
+    add edx, 40
+    cmp ecx, edx
+    jl .player_shuffle_check
+    add edx, 20
+    cmp ecx, edx
+    jg .player_shuffle_check
+    mov ecx, [rsp+0x20]
+    call seek_preview_from_x
+    mov dword [rel g_seek_drag], 1
+    mov rcx, [rel g_hwnd]
+    call [__imp_SetCapture]
+    call invalidate_window
+    jmp .done
+.player_shuffle_check:
+    ; 随机播放图标
+    mov eax, [rsp+0x20]
+    mov ecx, [rsp+0x24]
+    mov edx, [rel g_clientW]
+    shr edx, 1
+    sub edx, 110
+    cmp eax, edx
+    jl .player_repeat_check
+    add edx, 28
+    cmp eax, edx
+    jge .player_repeat_check
+    mov edx, [rel g_playerY]
+    add edx, 10
+    cmp ecx, edx
+    jl .player_repeat_check
+    add edx, 28
+    cmp ecx, edx
+    jg .player_repeat_check
+    call play_random
+    jmp .done
+.player_repeat_check:
+    mov eax, [rsp+0x20]
+    mov ecx, [rsp+0x24]
+    mov edx, [rel g_clientW]
+    shr edx, 1
+    add edx, 82
+    cmp eax, edx
+    jl .player_play_check
+    add edx, 28
+    cmp eax, edx
+    jge .player_play_check
+    mov edx, [rel g_playerY]
+    add edx, 10
+    cmp ecx, edx
+    jl .player_play_check
+    add edx, 28
+    cmp ecx, edx
+    jg .player_play_check
+    call toggle_repeat_mode
+    jmp .done
+.player_play_check:
+    ; 播放按钮
+    mov eax, [rsp+0x20]
+    mov ecx, [rsp+0x24]
+    mov edx, [rel g_clientW]
+    shr edx, 1
+    mov r8d, edx
+    mov r9d, [rel g_playerY]
+    add r9d, 24
+    ; 收藏（左）
+    cmp eax, 240
+    jl .chk_play
+    cmp eax, 266
+    jg .chk_play
+    cmp ecx, [rel g_playerY]
+    jl .chk_play
+    mov r10d, [rel g_playerY]
+    add r10d, 45
+    cmp ecx, r10d
+    jg .chk_play
+    call toggle_current_favorite
+    call invalidate_window
+    jmp .done
+.chk_play:
+    sub eax, edx
+    cmp eax, -20
+    jl .chk_prev
+    cmp eax, 20
+    jg .chk_prev
+    sub ecx, r9d
+    cmp ecx, -20
+    jl .chk_prev
+    cmp ecx, 20
+    jg .chk_prev
+    call toggle_play_sim
+    call invalidate_window
+    jmp .done
+.chk_prev:
+    ; 上一首 / 下一首
+    mov eax, [rsp+0x20]
+    mov ecx, [rsp+0x24]
+    mov edx, [rel g_clientW]
+    shr edx, 1
+    mov r8d, edx
+    sub r8d, 54
+    mov r9d, [rel g_playerY]
+    add r9d, 24
+    sub eax, r8d
+    cmp eax, -16
+    jl .chk_next
+    cmp eax, 16
+    jg .chk_next
+    sub ecx, r9d
+    cmp ecx, -16
+    jl .chk_next
+    cmp ecx, 16
+    jg .chk_next
+    dec dword [rel g_current]
+    mov eax, [rel g_current]
+    cmp eax, TRACK_COUNT
+    jge .prev_ok
+    mov eax, [rel g_track_count]
+    dec eax
+    cmp eax, TRACK_COUNT
+    jge .prev_store
+    xor eax, eax
+.prev_store:
+    mov [rel g_current], eax
+.prev_ok:
+    mov eax, [rel g_current]
+    mov [rel g_selected], eax
+    mov dword [rel g_pos_tenths], 0
+    call track_selected
+    call invalidate_window
+    jmp .done
+.chk_next:
+    mov eax, [rsp+0x20]
+    mov ecx, [rsp+0x24]
+    mov edx, [rel g_clientW]
+    shr edx, 1
+    mov r8d, edx
+    add r8d, 54
+    mov r9d, [rel g_playerY]
+    add r9d, 24
+    sub eax, r8d
+    cmp eax, -16
+    jl .done
+    cmp eax, 16
+    jg .done
+    sub ecx, r9d
+    cmp ecx, -16
+    jl .done
+    cmp ecx, 16
+    jg .done
+    inc dword [rel g_current]
+    mov eax, [rel g_track_count]
+    cmp dword [rel g_current], eax
+    jl .next_ok
+    mov dword [rel g_current], TRACK_COUNT
+    cmp eax, TRACK_COUNT
+    jg .next_ok
+    mov dword [rel g_current], 0
+.next_ok:
+    mov eax, [rel g_current]
+    mov [rel g_selected], eax
+    mov dword [rel g_pos_tenths], 0
+    call track_selected
+    call invalidate_window
+.done:
+    add rsp, 0x48
+    ret
+
+left_dblclick:
+    sub rsp, 0x38
+    cmp dword [rel g_multi_select], 0
+    jne .done
+    movsx eax, r15w
+    mov [rsp+0x20], eax
+    mov eax, r15d
+    sar eax, 16
+    movsx eax, ax
+    mov [rsp+0x24], eax
+    mov ecx, [rsp+0x20]
+    call dpi_unscale_value
+    mov [rsp+0x20], eax
+    mov ecx, [rsp+0x24]
+    call dpi_unscale_value
+    mov [rsp+0x24], eax
+    mov eax, [rsp+0x20]
+    mov ecx, [rsp+0x24]
+    mov r8d, [rel g_centerX]
+    cmp eax, r8d
+    jl .done
+    add r8d, [rel g_centerW]
+    cmp eax, r8d
+    jge .done
+    cmp ecx, [rel g_rowStartY]
+    jl .done
+    mov r9d, [rel g_rowStartY]
+    mov eax, ecx
+    sub eax, r9d
+    xor edx, edx
+    mov r8d, [rel g_row_h]
+    div r8d
+    cmp eax, [rel g_visible_rows]
+    jge .done
+    add eax, [rel g_scroll_top]
+    cmp eax, [rel g_view_count]
+    jge .done
+    lea rdx, [rel g_view_order]
+    mov eax, [rdx+rax*4]
+    mov [rel g_current], eax
+    mov [rel g_selected], eax
+    mov dword [rel g_pos_tenths], 0
+    mov dword [rel g_playing], 1
+    call track_selected
+    call invalidate_window
+.done:
+    add rsp, 0x38
+    ret
+
+toggle_current_favorite:
+    sub rsp, 0x28
+    mov ecx, [rel g_current]
+    call toggle_favorite_index
+    add rsp, 0x28
+    ret
+
+
+toggle_play_sim:
+    sub rsp, 0x28
+    cmp dword [rel g_playing], 0
+    je .play
+    mov dword [rel g_playing], 0
+    call bass_apply_playing
+    add rsp, 0x28
+    ret
+.play:
+    call current_track
+    mov ecx, [rax+32]
+    imul ecx, ecx, 10
+    cmp dword [rel g_pos_tenths], ecx
+    jl .start
+    mov dword [rel g_pos_tenths], 0
+.start:
+    mov dword [rel g_playing], 1
+    call history_record_current
+    call bass_apply_playing
+    add rsp, 0x28
+    ret
+
+on_timer:
+    sub rsp, 0x28
+    cmp dword [rel g_queue_dirty], 0
+    je .queue_save_done
+    inc dword [rel g_queue_dirty_ticks]
+    cmp dword [rel g_queue_dirty_ticks], 5
+    jl .queue_save_done
+    mov dword [rel g_queue_dirty_ticks], 0
+    call queue_save_file
+.queue_save_done:
+    call smtc_tick
+%if ENABLE_DESKTOP_LYRICS
+    call desktop_lyrics_update
+%endif
+    cmp dword [rel g_seek_drag], 0
+    jne .done
+    cmp dword [rel g_playing], 0
+    je .done
+    mov eax, [rel g_bass_stream]
+    test eax, eax
+    jz .sim_pos
+    mov ecx, eax
+    call [rel g_pBASS_ChannelIsActive]
+    test eax, eax
+    jnz .stream_running
+    mov dword [rsp+0x20], 0x7FFFFFFF
+    jmp .ab_ok
+.stream_running:
+    mov ecx, [rel g_bass_stream]
+    xor edx, edx
+    call [rel g_pBASS_ChannelGetPosition]
+    cmp rax, -1
+    je .sim_pos
+    mov rdx, rax
+    mov ecx, [rel g_bass_stream]
+    call [rel g_pBASS_ChannelBytes2Seconds]
+    movsd xmm1, [rel dbl_ten]
+    mulsd xmm0, xmm1
+    cvttsd2si eax, xmm0
+    jmp .have_pos
+.sim_pos:
+    mov eax, [rel g_pos_tenths]
+    add eax, 2
+.have_pos:
+    mov [rsp+0x20], eax
+    mov eax, [rel g_ab_track]
+    cmp eax, [rel g_current]
+    jne .ab_ok
+    cmp dword [rel g_ab_a], 0
+    jl .ab_ok
+    mov edx, [rel g_ab_b]
+    cmp edx, [rel g_ab_a]
+    jle .ab_ok
+    mov eax, [rsp+0x20]
+    cmp eax, edx
+    jl .ab_ok
+    mov ecx, [rel g_ab_a]
+    mov [rel g_pos_tenths], ecx
+    mov ecx, [rel g_bass_stream]
+    test ecx, ecx
+    jz .ab_redraw
+    call bass_seek_handle_to_tenths
+.ab_redraw:
+    call invalidate_window
+    jmp .done
+.ab_ok:
+    mov eax, [rsp+0x20]
+    mov edx, [rel g_current]
+    imul edx, edx, TRACK_SIZE
+    lea rcx, [rel g_tracks]
+    add rcx, rdx
+    mov edx, [rcx+32]
+    imul edx, edx, 10
+    cmp eax, edx
+    jl .setpos
+    cmp dword [rel g_repeat_mode], 1
+    je .repeat_one
+    cmp dword [rel g_repeat_mode], 0
+    je .repeat_all
+    mov [rel g_pos_tenths], edx
+    mov dword [rel g_playing], 0
+    call bass_release_stream
+    call invalidate_window
+    jmp .done
+.repeat_one:
+    mov dword [rel g_pos_tenths], 0
+    mov dword [rel g_playing], 1
+    call current_track
+    mov rax, [rax+64]
+    test rax, rax
+    jz .repeat_one_done
+    call bass_start_current
+.repeat_one_done:
+    call invalidate_window
+    jmp .done
+.repeat_all:
+    mov dword [rel g_playing], 1
+    call next_track
+    jmp .done
+.setpos:
+    mov [rel g_pos_tenths], eax
+    call refresh_playback_display
+.done:
+    add rsp, 0x28
+    ret
+
+invalidate_window:
+    sub rsp, 0x28
+    mov rcx, [rel g_hwnd]
+    test rcx, rcx
+    jz .done
+    call [__imp_IsIconic]
+    test eax, eax
+    jnz .done
+    mov rcx, [rel g_hwnd]
+    xor edx, edx
+    xor r8d, r8d
+    call [__imp_InvalidateRect]
+.done:
+    add rsp, 0x28
+    ret
+
+; 释放后台位图/内存 DC；最小化或隐藏到托盘时回收显存/私有内存
+paint_buffer_free:
+    sub rsp, 0x28
+    mov qword [rel g_sel_brush], 0
+    mov qword [rel g_sel_pen], 0
+    cmp qword [rel g_mem_dc], 0
+    je .clear
+    cmp qword [rel g_mem_bmp], 0
+    je .del_dc
+    mov rcx, [rel g_mem_dc]
+    mov rdx, [rel g_old_bmp]
+    call [__imp_SelectObject]
+    mov rcx, [rel g_mem_bmp]
+    call [__imp_DeleteObject]
+    mov qword [rel g_mem_bmp], 0
+.del_dc:
+    mov rcx, [rel g_mem_dc]
+    call [__imp_DeleteDC]
+    mov qword [rel g_mem_dc], 0
+    mov qword [rel g_old_bmp], 0
+.clear:
+    mov dword [rel g_buf_w], 0
+    mov dword [rel g_buf_h], 0
+    add rsp, 0x28
+    ret
+
+; 只失效播放条进度/时间区域（用于计时刷新与进度拖动预览）
+
+invalidate_right_panel_region:
+    sub rsp, 0x28
+    cmp dword [rel g_rightW], 0
+    je .done
+    mov ecx, [rel g_rightX]
+    mov edx, TITLEBAR_H
+    mov r8d, [rel g_rightW]
+    mov r9d, [rel g_playerY]
+    sub r9d, edx
+    call invalidate_rect
+.done:
+    add rsp, 0x28
+    ret
+
+invalidate_progress_region:
+    sub rsp, 0x28
+    mov ecx, [rel g_clientW]
+    shr ecx, 1
+    sub ecx, 262
+    mov edx, [rel g_playerY]
+    add edx, 41
+    mov r8d, 528
+    mov r9d, PLAYER_H - 41
+    call invalidate_rect
+    add rsp, 0x28
+    ret
+
+invalidate_volume_region:
+    sub rsp, 0x28
+    mov ecx, [rel g_clientW]
+    sub ecx, 246
+    mov edx, [rel g_playerY]
+    add edx, 17
+    mov r8d, 146
+    mov r9d, 29
+    call invalidate_rect
+    add rsp, 0x28
+    ret
+
+; 仅失效中心列表区（列宽拖动/排序等）
+invalidate_columns_region:
+    sub rsp, 0x28
+    mov ecx, [rel g_centerX]
+    mov edx, [rel g_tableHeadY]
+    mov r8d, [rel g_centerW]
+    mov r9d, [rel g_playerY]
+    sub r9d, edx
+    call invalidate_rect
+    add rsp, 0x28
+    ret
+
+; ecx=x, edx=y, r8d=w, r9d=h（96 DPI 逻辑坐标）；最小化时跳过
+invalidate_rect:
+    sub rsp, 0x58
+    test r8d, r8d
+    jle .done
+    test r9d, r9d
+    jle .done
+    mov [rsp+0x40], ecx
+    mov [rsp+0x44], edx
+    mov [rsp+0x48], r8d
+    mov [rsp+0x4C], r9d
+    mov rcx, [rel g_hwnd]
+    test rcx, rcx
+    jz .done
+    call [__imp_IsIconic]
+    test eax, eax
+    jnz .done
+    mov ecx, [rsp+0x40]
+    call dpi_scale_value
+    mov [rsp+0x30], eax
+    mov ecx, [rsp+0x44]
+    call dpi_scale_value
+    mov [rsp+0x34], eax
+    mov ecx, [rsp+0x40]
+    add ecx, [rsp+0x48]
+    call dpi_scale_value
+    mov [rsp+0x38], eax
+    mov ecx, [rsp+0x44]
+    add ecx, [rsp+0x4C]
+    call dpi_scale_value
+    mov [rsp+0x3C], eax
+    mov rcx, [rel g_hwnd]
+    lea rdx, [rsp+0x30]
+    xor r8d, r8d
+    call [__imp_InvalidateRect]
+.done:
+    add rsp, 0x58
+    ret
+
+draw_state_reset:
+    mov qword [rel g_txt_sel_font], 0
+    mov dword [rel g_txt_sel_color], -1
+    mov dword [rel g_txt_sel_bk], -1
+    ret
+
+; 播放位置/音量等变化只刷新播放条；歌词页当前行变化时同时刷新右侧面板
+; 右栏歌词当前行变化时只刷新右侧面板
+refresh_lyrics_highlight:
+    sub rsp, 0x38
+    cmp dword [rel g_rightW], 0
+    je .done
+    cmp dword [rel g_panel_tab], 0
+    jne .done
+    call lyrics_prepare_current
+    call current_track
+    mov ecx, [rax+36]
+    mov [rsp+0x20], ecx
+    mov rax, [rax+40]
+    mov [rsp+0x28], rax
+    cmp dword [rel g_lrc_custom], 0
+    je .src_ready
+    mov eax, [rel g_lrc_count]
+    mov [rsp+0x20], eax
+    lea rax, [rel g_lrc_lines]
+    mov [rsp+0x28], rax
+.src_ready:
+    mov dword [rsp+0x30], -1
+    xor ecx, ecx
+.loop:
+    cmp ecx, [rsp+0x20]
+    jge .found
+    mov rdx, [rsp+0x28]
+    mov eax, ecx
+    shl eax, 4
+    add rdx, rax
+    mov r8d, [rdx]
+    cmp r8d, [rel g_pos_tenths]
+    jg .found
+    mov [rsp+0x30], ecx
+    inc ecx
+    jmp .loop
+.found:
+    mov eax, [rsp+0x30]
+    cmp eax, [rel g_last_lrc_line]
+    je .done
+    mov [rel g_last_lrc_line], eax
+    mov ecx, [rel g_rightX]
+    mov edx, TITLEBAR_H
+    mov r8d, [rel g_rightW]
+    mov r9d, [rel g_clientH]
+    sub r9d, edx
+    call invalidate_rect
+.done:
+    add rsp, 0x38
+    ret
+
+; 播放位置变化时：只在显示秒数/进度像素变化时刷新进度区，并更新歌词高亮
+refresh_playback_display:
+    sub rsp, 0x48
+    call refresh_lyrics_highlight
+    mov eax, [rel g_current]
+    cmp eax, [rel g_disp_track]
+    jne .dirty
+    mov eax, [rel g_pos_tenths]
+    xor edx, edx
+    mov ecx, 10
+    div ecx
+    cmp eax, [rel g_disp_sec]
+    jne .dirty
+    call current_track
+    mov ecx, [rax+32]
+    imul ecx, ecx, 10
+    test ecx, ecx
+    jz .px_zero
+    mov eax, [rel g_pos_tenths]
+    imul eax, eax, 420
+    xor edx, edx
+    div ecx
+    cmp eax, 420
+    jbe .px_ok
+    mov eax, 420
+.px_ok:
+    cmp eax, [rel g_disp_px]
+    jne .dirty
+    jmp .done
+.px_zero:
+    cmp dword [rel g_disp_px], 0
+    je .done
+.dirty:
+    mov eax, [rel g_current]
+    mov [rel g_disp_track], eax
+    mov eax, [rel g_pos_tenths]
+    xor edx, edx
+    mov ecx, 10
+    div ecx
+    mov [rel g_disp_sec], eax
+    call current_track
+    mov ecx, [rax+32]
+    imul ecx, ecx, 10
+    xor eax, eax
+    test ecx, ecx
+    jz .store_px
+    mov eax, [rel g_pos_tenths]
+    imul eax, eax, 420
+    xor edx, edx
+    div ecx
+    cmp eax, 420
+    jbe .store_px
+    mov eax, 420
+.store_px:
+    mov [rel g_disp_px], eax
+    call invalidate_progress_region
+.done:
+    add rsp, 0x48
+    ret
+
+; 播放位置/音量等变化只刷新播放条；歌词页当前行变化时同时刷新右侧面板
+invalidate_playback_region:
+    sub rsp, 0x28
+    xor ecx, ecx
+    mov edx, [rel g_playerY]
+    mov r8d, [rel g_clientW]
+    mov r9d, [rel g_clientH]
+    sub r9d, edx
+    call invalidate_rect
+    call refresh_lyrics_highlight
+    add rsp, 0x28
+    ret
+
+; 失效可见列表行区域（滚轮滚动后仅重绘列表行带）
+invalidate_rows_region:
+    sub rsp, 0x28
+    cmp dword [rel g_view], VIEW_SETTINGS
+    je .full
+    cmp dword [rel g_visible_rows], 0
+    jle .done
+    mov r9d, [rel g_row_h]
+    mov eax, [rel g_visible_rows]
+    imul r9d, eax
+    mov ecx, [rel g_centerX]
+    mov edx, [rel g_rowStartY]
+    mov r8d, [rel g_centerW]
+    call invalidate_rect
+    add rsp, 0x28
+    ret
+.full:
+    call invalidate_window
+.done:
+    add rsp, 0x28
+    ret
+
+; ecx=曲目索引；命中当前视图的可见行时只失效该行
+invalidate_track_row:
+    sub rsp, 0x38
+    cmp dword [rel g_view], VIEW_SETTINGS
+    je .done
+    test ecx, ecx
+    js .done
+    mov [rsp+0x20], ecx
+    xor edx, edx
+.loop:
+    cmp edx, [rel g_view_count]
+    jge .done
+    lea r8, [rel g_view_order]
+    mov eax, [r8+rdx*4]
+    cmp eax, [rsp+0x20]
+    je .found
+    inc edx
+    jmp .loop
+.found:
+    mov eax, edx
+    sub eax, [rel g_scroll_top]
+    js .done
+    cmp eax, [rel g_visible_rows]
+    jge .done
+    imul eax, dword [rel g_row_h]
+    add eax, [rel g_rowStartY]
+    mov r9d, [rel g_row_h]
+    mov [rsp+0x24], r9d
+    mov r8d, [rel g_centerW]
+    mov edx, eax
+    mov ecx, [rel g_centerX]
+    call invalidate_rect
+.done:
+    add rsp, 0x38
+    ret
+
+; ============================================================
+; 绘制入口
+; ============================================================
+paint_root:
+    sub rsp, 0x98
+    mov rcx, [rel g_hwnd]
+    lea rdx, [rel g_ps]
+    call [__imp_BeginPaint]
+    mov [rel g_window_dc], rax
+    test rax, rax
+    jz .ret
+    mov rcx, [rel g_hwnd]
+    call [__imp_IsIconic]
+    test eax, eax
+    jnz .endpaint
+    call client_metrics_refresh
+    call layout_update
+    ; 本次需要重绘的物理像素矩形（来自 PAINTSTRUCT.rcPaint）
+    mov eax, [rel g_ps+12]
+    mov [rsp+0x40], eax
+    mov eax, [rel g_ps+16]
+    mov [rsp+0x44], eax
+    mov eax, [rel g_ps+20]
+    mov [rsp+0x48], eax
+    mov eax, [rel g_ps+24]
+    mov [rsp+0x4C], eax
+    mov eax, [rel g_client_phys_w]
+    test eax, eax
+    jz .endpaint
+    mov eax, [rel g_client_phys_h]
+    test eax, eax
+    jz .endpaint
+    ; 缓存后台 DC/位图；仅在客户区物理尺寸变化时重建
+    cmp qword [rel g_mem_dc], 0
+    je .recreate
+    cmp qword [rel g_mem_bmp], 0
+    je .recreate
+    mov eax, [rel g_client_phys_w]
+    cmp eax, [rel g_buf_w]
+    jne .recreate
+    mov eax, [rel g_client_phys_h]
+    cmp eax, [rel g_buf_h]
+    jne .recreate
+    jmp .buffer_ready
+.recreate:
+    cmp qword [rel g_mem_dc], 0
+    je .create_dc
+    cmp qword [rel g_mem_bmp], 0
+    je .create_bmp
+    mov rcx, [rel g_mem_dc]
+    mov rdx, [rel g_old_bmp]
+    call [__imp_SelectObject]
+    mov rcx, [rel g_mem_bmp]
+    call [__imp_DeleteObject]
+    mov qword [rel g_mem_bmp], 0
+    jmp .create_bmp
+.create_dc:
+    mov rcx, [rel g_window_dc]
+    call [__imp_CreateCompatibleDC]
+    mov [rel g_mem_dc], rax
+    test rax, rax
+    jz .endpaint
+.create_bmp:
+    mov rcx, [rel g_window_dc]
+    mov edx, [rel g_client_phys_w]
+    mov r8d, [rel g_client_phys_h]
+    call [__imp_CreateCompatibleBitmap]
+    mov [rel g_mem_bmp], rax
+    test rax, rax
+    jz .endpaint
+    mov rcx, [rel g_mem_dc]
+    mov rdx, rax
+    call [__imp_SelectObject]
+    mov [rel g_old_bmp], rax
+    mov eax, [rel g_client_phys_w]
+    mov [rel g_buf_w], eax
+    mov eax, [rel g_client_phys_h]
+    mov [rel g_buf_h], eax
+    mov dword [rsp+0x40], 0
+    mov dword [rsp+0x44], 0
+    mov eax, [rel g_client_phys_w]
+    mov [rsp+0x48], eax
+    mov eax, [rel g_client_phys_h]
+    mov [rsp+0x4C], eax
+.buffer_ready:
+    mov eax, [rsp+0x40]
+    cmp eax, [rsp+0x48]
+    jge .endpaint
+    mov eax, [rsp+0x44]
+    cmp eax, [rsp+0x4C]
+    jge .endpaint
+    mov dword [rel g_paint_full], 0
+    cmp dword [rsp+0x40], 0
+    jg .not_full
+    cmp dword [rsp+0x44], 0
+    jg .not_full
+    mov eax, [rel g_client_phys_w]
+    cmp dword [rsp+0x48], eax
+    jl .not_full
+    mov eax, [rel g_client_phys_h]
+    cmp dword [rsp+0x4C], eax
+    jl .not_full
+    mov dword [rel g_paint_full], 1
+.not_full:
+    call draw_state_reset
+    mov rax, [rel g_mem_dc]
+    mov [rel g_draw_dc], rax
+    mov rcx, rax
+    call dpi_mapping_apply
+    cmp dword [rel g_paint_full], 0
+    jne .draw_all
+    ; 音量区完全包含在脏区内时只画音量区
+    mov ecx, [rel g_clientW]
+    sub ecx, 246
+    call dpi_scale_value
+    cmp dword [rsp+0x40], eax
+    jl .check_progress_region
+    mov ecx, [rel g_clientW]
+    sub ecx, 100
+    call dpi_scale_value
+    cmp dword [rsp+0x48], eax
+    jg .check_progress_region
+    mov ecx, [rel g_playerY]
+    add ecx, 17
+    call dpi_scale_value
+    cmp dword [rsp+0x44], eax
+    jl .check_progress_region
+    mov ecx, [rel g_playerY]
+    add ecx, 46
+    call dpi_scale_value
+    cmp dword [rsp+0x4C], eax
+    jg .check_progress_region
+    call draw_volume_only
+    jmp .after_draw
+.check_progress_region:
+    ; 进度/时间区域完全包含在脏区内时只画进度区，避开封面 GDI+
+    mov ecx, [rel g_clientW]
+    shr ecx, 1
+    sub ecx, 262
+    call dpi_scale_value
+    cmp dword [rsp+0x40], eax
+    jl .check_player_bar
+    mov ecx, [rel g_clientW]
+    shr ecx, 1
+    add ecx, 266
+    call dpi_scale_value
+    cmp dword [rsp+0x48], eax
+    jg .check_player_bar
+    mov ecx, [rel g_playerY]
+    add ecx, 41
+    call dpi_scale_value
+    cmp dword [rsp+0x44], eax
+    jl .check_player_bar
+    mov ecx, [rel g_playerY]
+    add ecx, PLAYER_H
+    call dpi_scale_value
+    cmp dword [rsp+0x4C], eax
+    jg .check_player_bar
+    call draw_progress_only
+    jmp .after_draw
+.check_player_bar:
+    mov ecx, [rel g_playerY]
+    call dpi_scale_value
+    cmp dword [rsp+0x44], eax
+    jl .try_row_fast
+    call draw_playback_only
+    jmp .after_draw
+.try_row_fast:
+    ; 标题栏单独刷新
+    mov ecx, TITLEBAR_H
+    call dpi_scale_value
+    cmp dword [rsp+0x4C], eax
+    jle .draw_titlebar_path
+    ; 侧栏单独刷新
+    cmp dword [rel g_sidebar_hidden], 0
+    jne .check_sidebar_skip
+    xor ecx, ecx
+    call dpi_scale_value
+    cmp dword [rsp+0x40], eax
+    jl .check_right_partial
+    mov ecx, SIDEBAR_W
+    call dpi_scale_value
+    cmp dword [rsp+0x48], eax
+    jg .check_right_partial
+    mov ecx, TITLEBAR_H
+    call dpi_scale_value
+    cmp dword [rsp+0x44], eax
+    jl .check_right_partial
+    mov ecx, [rel g_playerY]
+    call dpi_scale_value
+    cmp dword [rsp+0x4C], eax
+    jg .check_right_partial
+    call draw_sidebar_only
+    jmp .after_draw
+.check_sidebar_skip:
+.check_right_partial:
+    cmp dword [rel g_view], VIEW_SETTINGS
+    je .check_row_area
+    cmp dword [rel g_rightW], 0
+    je .check_row_area
+    mov ecx, [rel g_rightX]
+    call dpi_scale_value
+    cmp dword [rsp+0x40], eax
+    jl .check_row_area
+    mov ecx, [rel g_clientW]
+    call dpi_scale_value
+    cmp dword [rsp+0x48], eax
+    jg .check_row_area
+    mov ecx, TITLEBAR_H
+    call dpi_scale_value
+    cmp dword [rsp+0x44], eax
+    jl .check_row_area
+    mov ecx, [rel g_playerY]
+    call dpi_scale_value
+    cmp dword [rsp+0x4C], eax
+    jg .check_row_area
+    call draw_right_panel_only
+    jmp .after_draw
+.draw_titlebar_path:
+    call draw_titlebar_only
+    jmp .after_draw
+.check_row_area:
+    cmp dword [rel g_view], VIEW_SETTINGS
+    je .partial_clip
+    cmp dword [rel g_view_count], 0
+    jle .partial_clip
+    mov ecx, [rel g_rowStartY]
+    call dpi_scale_value
+    cmp dword [rsp+0x44], eax
+    jl .partial_clip
+    mov eax, [rel g_visible_rows]
+    mov ecx, [rel g_row_h]
+    imul eax, ecx
+    add eax, [rel g_rowStartY]
+    mov ecx, eax
+    call dpi_scale_value
+    cmp dword [rsp+0x4C], eax
+    jg .partial_clip
+    mov ecx, [rel g_centerX]
+    call dpi_scale_value
+    cmp dword [rsp+0x40], eax
+    jl .partial_clip
+    mov ecx, [rel g_centerX]
+    add ecx, [rel g_centerW]
+    call dpi_scale_value
+    cmp dword [rsp+0x48], eax
+    jg .partial_clip
+    mov ecx, [rsp+0x44]
+    call dpi_unscale_value
+    sub eax, [rel g_rowStartY]
+    jns .row_top_ok
+    xor eax, eax
+.row_top_ok:
+    xor edx, edx
+    mov ecx, [rel g_row_h]
+    div ecx
+    mov [rsp+0x60], eax
+    mov ecx, [rsp+0x4C]
+    dec ecx
+    call dpi_unscale_value
+    sub eax, [rel g_rowStartY]
+    jns .row_bot_ok
+    xor eax, eax
+.row_bot_ok:
+    xor edx, edx
+    mov ecx, [rel g_row_h]
+    div ecx
+    mov ecx, [rel g_visible_rows]
+    dec ecx
+    cmp eax, ecx
+    jle .row_last_ok
+    mov eax, ecx
+.row_last_ok:
+    mov [rsp+0x64], eax
+    mov eax, [rsp+0x60]
+.row_fast_loop:
+    cmp eax, [rsp+0x64]
+    jg .after_draw
+    mov [rsp+0x68], eax
+    mov ecx, eax
+    call draw_list_row
+    mov eax, [rsp+0x68]
+    inc eax
+    jmp .row_fast_loop
+.partial_clip:
+    mov ecx, [rsp+0x40]
+    call dpi_unscale_value
+    dec eax
+    mov [rsp+0x50], eax
+    mov ecx, [rsp+0x44]
+    call dpi_unscale_value
+    dec eax
+    mov [rsp+0x54], eax
+    mov ecx, [rsp+0x48]
+    call dpi_unscale_value
+    add eax, 2
+    mov [rsp+0x58], eax
+    mov ecx, [rsp+0x4C]
+    call dpi_unscale_value
+    add eax, 2
+    mov [rsp+0x5C], eax
+    mov rcx, [rel g_mem_dc]
+    mov edx, [rsp+0x50]
+    mov r8d, [rsp+0x54]
+    mov r9d, [rsp+0x58]
+    mov eax, [rsp+0x5C]
+    mov [rsp+0x20], eax
+    call [__imp_IntersectClipRect]
+    ; 若脏区完全位于中心列表/表头区，只清底并重画中心区
+    cmp dword [rel g_view], VIEW_SETTINGS
+    je .partial_full_ui
+    mov ecx, [rel g_centerX]
+    call dpi_scale_value
+    cmp dword [rsp+0x40], eax
+    jl .partial_full_ui
+    mov ecx, [rel g_centerX]
+    add ecx, [rel g_centerW]
+    call dpi_scale_value
+    cmp dword [rsp+0x48], eax
+    jg .partial_full_ui
+    mov ecx, [rel g_tableHeadY]
+    call dpi_scale_value
+    cmp dword [rsp+0x44], eax
+    jl .partial_full_ui
+    mov ecx, [rel g_playerY]
+    call dpi_scale_value
+    cmp dword [rsp+0x4C], eax
+    jg .partial_full_ui
+    mov r10d, [rel g_clr_content]
+    mov ecx, [rel g_centerX]
+    mov edx, [rel g_tableHeadY]
+    mov r8d, [rel g_centerW]
+    mov r9d, [rel g_playerY]
+    sub r9d, edx
+    call fill_rect
+    call draw_center
+    jmp .after_draw
+.partial_full_ui:
+    call draw_ui
+    jmp .after_draw
+.draw_all:
+    call draw_ui
+.after_draw:
+    mov rcx, [rel g_mem_dc]
+    xor edx, edx
+    call [__imp_SelectClipRgn]
+    mov rcx, [rel g_mem_dc]
+    call dpi_mapping_reset
+    mov rcx, [rel g_window_dc]
+    mov edx, [rsp+0x40]
+    mov r8d, [rsp+0x44]
+    mov r9d, [rsp+0x48]
+    sub r9d, edx
+    mov eax, [rsp+0x4C]
+    mov r10d, [rsp+0x44]
+    sub eax, r10d
+    mov [rsp+0x20], eax
+    mov rax, [rel g_mem_dc]
+    mov [rsp+0x28], rax
+    mov eax, [rsp+0x40]
+    mov [rsp+0x30], eax
+    mov eax, r10d
+    mov [rsp+0x38], eax
+    mov qword [rsp+0x40], SRCCOPY
+    call [__imp_BitBlt]
+    mov qword [rel g_draw_dc], 0
+.endpaint:
+    mov rcx, [rel g_hwnd]
+    lea rdx, [rel g_ps]
+    call [__imp_EndPaint]
+.ret:
+    add rsp, 0x98
+    ret
+
+
+; 标题栏区域（含标题栏背景、菜单、搜索框与窗口按钮）
+draw_titlebar_area:
+    sub rsp, 0x28
+    ; 标题栏
+    mov r10d, [rel g_clr_titlebar]
+    xor ecx, ecx
+    xor edx, edx
+    mov r8d, [rel g_clientW]
+    mov r9d, TITLEBAR_H
+    call fill_rect
+    ; 标志方块
+    mov rcx, 12
+    mov rdx, 10
+    mov r8d, 22
+    mov r9d, 22
+    mov r10d, 5
+    mov r11d, [rel g_clr_accent]
+    call round_fill
+    ; 标志图标
+    SET_TEXT g_font_icon_14, g_clr_white, FLAG_CENTER, 22
+    TXT s_ico_musicnote, 12, 10, 22
+    ; 应用名
+    SET_TEXT g_font_med_14, g_clr_text, FLAG_LEFT, 22
+    TXT s_app_name, 42, 10, 110
+    ; 菜单
+    SET_TEXT g_font_12, g_clr_text2, FLAG_LEFT, 22
+    TXT s_menu_file, 138, 10, 40
+    TXT s_menu_play, 174, 10, 40
+    TXT s_menu_view, 210, 10, 40
+    TXT s_menu_help, 246, 10, 40
+    TXT s_menu_speed, 286, 10, 36
+    TXT s_menu_eq, 326, 10, 36
+    ; 搜索框
+    mov rax, [rel g_clientW]
+    shr rax, 1
+    sub rax, 180
+    mov ecx, eax
+    mov edx, 7
+    mov r8d, 360
+    mov r9d, 28
+    mov r10d, 8
+    mov r11d, [rel g_clr_input]
+    call round_fill
+    ; 搜索图标
+    mov edx, [rel g_clientW]
+    shr edx, 1
+    sub edx, 172
+    SET_TEXT g_font_icon_14, g_clr_text3, FLAG_CENTER, 28
+    mov r8d, 7
+    mov r9d, 24
+    lea rcx, [rel s_ico_search]
+    call text_line
+    ; 搜索内容 / 占位
+    cmp dword [rel g_search_active], 0
+    je .search_normal
+    cmp word [rel g_ime_comp], 0
+    je .search_normal
+    lea rcx, [rel g_search_display]
+    lea rdx, [rel g_search_text]
+    call [__imp_lstrcpyW]
+    lea rcx, [rel g_search_display]
+    lea rdx, [rel g_ime_comp]
+    call [__imp_lstrcatW]
+    SET_TEXT g_font_12, g_clr_text, FLAG_LEFT, 28
+    lea rcx, [rel g_search_display]
+    jmp .search_text_draw
+.search_normal:
+    cmp dword [rel g_search_len], 0
+    je .search_placeholder
+    SET_TEXT g_font_12, g_clr_text, FLAG_LEFT, 28
+    lea rcx, [rel g_search_text]
+    jmp .search_text_draw
+.search_placeholder:
+    SET_TEXT g_font_12, g_clr_text3, FLAG_LEFT, 28
+    lea rcx, [rel s_search_placeholder]
+    cmp dword [rel g_view], VIEW_SETTINGS
+    jne .search_text_draw
+    lea rcx, [rel s_set_search_placeholder]
+.search_text_draw:
+    mov edx, [rel g_clientW]
+    shr edx, 1
+    sub edx, 148
+    mov r8d, 7
+    mov r9d, 256
+    call text_line
+    ; 搜索历史按钮
+    SET_TEXT g_font_icon_14, g_clr_text3, FLAG_CENTER, 28
+    mov edx, [rel g_clientW]
+    shr edx, 1
+    add edx, 118
+    mov r8d, 7
+    mov r9d, 20
+    lea rcx, [rel s_ico_history]
+    call text_line
+    cmp dword [rel g_search_len], 0
+    je .search_hidden
+    SET_TEXT g_font_icon_14, g_clr_text3, FLAG_CENTER, 28
+    mov edx, [rel g_clientW]
+    shr edx, 1
+    add edx, 150
+    mov r8d, 7
+    mov r9d, 20
+    lea rcx, [rel s_ico_close]
+    call text_line
+.search_hidden:
+    ; 窗口按钮
+    mov eax, [rel g_hover_btn]
+    cmp eax, -1
+    je .cap_no_hover
+    imul eax, eax, CAPTION_BTN_W
+    mov ecx, [rel g_clientW]
+    sub ecx, CAPTION_BTN_W*3
+    add ecx, eax
+    xor edx, edx
+    mov r8d, CAPTION_BTN_W
+    mov r9d, TITLEBAR_H
+    mov r10d, [rel g_clr_caption_hover]
+    cmp dword [rel g_hover_btn], 2
+    jne .cap_bg
+    mov r10d, [rel g_clr_close_hover]
+.cap_bg:
+    call fill_rect
+.cap_no_hover:
+    SET_TEXT g_font_icon_16, g_clr_text2, FLAG_CENTER, TITLEBAR_H
+    mov edx, [rel g_clientW]
+    sub edx, CAPTION_BTN_W*3
+    lea rcx, [rel s_ico_minimize]
+    mov r8d, 0
+    mov r9d, CAPTION_BTN_W
+    call text_line
+    mov rcx, [rel g_hwnd]
+    call [__imp_IsZoomed]
+    lea rcx, [rel s_ico_maximize]
+    test eax, eax
+    jz .max_label
+    lea rcx, [rel s_ico_restore]
+.max_label:
+    mov edx, [rel g_clientW]
+    sub edx, CAPTION_BTN_W*2
+    mov r8d, 0
+    mov r9d, CAPTION_BTN_W
+    call text_line
+    mov eax, [rel g_clr_text2]
+    cmp dword [rel g_hover_btn], 2
+    jne .close_color
+    mov eax, [rel g_clr_white]
+.close_color:
+    mov [rel g_txt_color], eax
+    mov edx, [rel g_clientW]
+    sub edx, CAPTION_BTN_W
+    lea rcx, [rel s_ico_close]
+    mov r8d, 0
+    mov r9d, CAPTION_BTN_W
+    call text_line
+    add rsp, 0x28
+    ret
+
+draw_titlebar_only:
+    sub rsp, 0x28
+    call draw_titlebar_area
+    add rsp, 0x28
+    ret
+
+draw_sidebar_only:
+    sub rsp, 0x28
+    mov r10d, [rel g_clr_sidebar]
+    xor ecx, ecx
+    mov edx, TITLEBAR_H
+    mov r8d, SIDEBAR_W
+    mov r9d, [rel g_playerY]
+    sub r9d, edx
+    call fill_rect
+    mov r10d, [rel g_clr_border]
+    mov ecx, SIDEBAR_W
+    mov edx, TITLEBAR_H
+    mov r8d, 1
+    mov r9d, [rel g_playerY]
+    sub r9d, edx
+    call fill_rect
+    call draw_sidebar
+    add rsp, 0x28
+    ret
+
+draw_right_panel_only:
+    sub rsp, 0x28
+    cmp dword [rel g_view], VIEW_SETTINGS
+    je .done
+    cmp dword [rel g_rightW], 0
+    je .done
+    mov r10d, [rel g_clr_sidebar]
+    mov ecx, [rel g_rightX]
+    mov edx, TITLEBAR_H
+    mov r8d, [rel g_rightW]
+    mov r9d, [rel g_playerY]
+    sub r9d, edx
+    call fill_rect
+    mov r10d, [rel g_clr_border]
+    mov ecx, [rel g_rightX]
+    mov edx, TITLEBAR_H
+    mov r8d, 1
+    mov r9d, [rel g_playerY]
+    sub r9d, edx
+    call fill_rect
+    call draw_right_panel
+.done:
+    add rsp, 0x28
+    ret
+
+draw_ui:
+    sub rsp, 0x28
+    ; 背景
+    mov r10d, [rel g_clr_window]
+    xor ecx, ecx
+    xor edx, edx
+    mov r8d, [rel g_clientW]
+    mov r9d, [rel g_clientH]
+    call fill_rect
+    call draw_titlebar_area
+    cmp dword [rel g_sidebar_hidden], 0
+    jne .skip_sidebar_bg
+    ; 侧栏
+    mov r10d, [rel g_clr_sidebar]
+    xor ecx, ecx
+    mov edx, TITLEBAR_H
+    mov r8d, SIDEBAR_W
+    mov r9d, [rel g_clientH]
+    sub r9d, TITLEBAR_H
+    call fill_rect
+    mov r10d, [rel g_clr_border]
+    mov ecx, SIDEBAR_W
+    mov edx, TITLEBAR_H
+    mov r8d, 1
+    mov r9d, [rel g_clientH]
+    sub r9d, TITLEBAR_H
+    call fill_rect
+.skip_sidebar_bg:
+    ; 内容区
+    mov r10d, [rel g_clr_content]
+    mov ecx, [rel g_centerX]
+    mov edx, TITLEBAR_H
+    mov r8d, [rel g_centerW]
+    mov r9d, [rel g_clientH]
+    sub r9d, TITLEBAR_H
+    call fill_rect
+    ; 右侧面板
+    cmp dword [rel g_rightW], 0
+    je .no_right
+    mov r10d, [rel g_clr_sidebar]
+    mov ecx, [rel g_rightX]
+    mov edx, TITLEBAR_H
+    mov r8d, [rel g_rightW]
+    mov r9d, [rel g_clientH]
+    sub r9d, TITLEBAR_H
+    call fill_rect
+    mov r10d, [rel g_clr_border]
+    mov ecx, [rel g_rightX]
+    mov edx, TITLEBAR_H
+    mov r8d, 1
+    mov r9d, [rel g_clientH]
+    sub r9d, TITLEBAR_H
+    call fill_rect
+.no_right:
+    ; 底部播放栏
+    mov r10d, [rel g_clr_content]
+    xor ecx, ecx
+    mov edx, [rel g_playerY]
+    mov r8d, [rel g_clientW]
+    mov r9d, PLAYER_H
+    call fill_rect
+    mov r10d, [rel g_clr_border]
+    xor ecx, ecx
+    mov edx, [rel g_playerY]
+    mov r8d, [rel g_clientW]
+    mov r9d, 1
+    call fill_rect
+    call draw_sidebar
+    cmp dword [rel g_view], VIEW_SETTINGS
+    je .draw_settings_page
+    call draw_center
+    call draw_right_panel
+    jmp .after_center
+.draw_settings_page:
+    call draw_settings_page
+.after_center:
+    call draw_player_bar
+    add rsp, 0x28
+    ret
+
+
+draw_center:
+    sub rsp, 0x88
+    lea rcx, [rel g_count_buf]
+    lea rdx, [rel s_count_fmt]
+    mov r8d, [rel g_view_count]
+    xor eax, eax
+    call [__imp_wsprintfW]
+    ; 顶部标题
+    SET_TEXT g_font_med_14, g_clr_text, FLAG_LEFT, 22
+    mov edx, [rel g_centerX]
+    add edx, 16
+    mov r8d, [rel g_toolbarY]
+    add r8d, 11
+    mov rcx, [rel g_view_title]
+    mov r9d, 140
+    call text_line
+    SET_TEXT g_font_12, g_clr_text3, FLAG_LEFT, 20
+    mov edx, [rel g_centerX]
+    add edx, 164
+    mov r8d, [rel g_toolbarY]
+    add r8d, 13
+    lea rcx, [rel g_count_buf]
+    mov r9d, 80
+    call text_line
+    ; 工具栏动作
+    mov eax, [rel g_centerX]
+    add eax, [rel g_centerW]
+    sub eax, 14
+    mov [rsp+0x20], eax          ; rightEdge
+    sub eax, 54
+    mov [rsp+0x24], eax          ; import
+    sub eax, 8
+    sub eax, 54
+    mov [rsp+0x28], eax          ; random
+    sub eax, 8
+    sub eax, 86
+    mov [rsp+0x2C], eax          ; play all
+    sub eax, 8
+    sub eax, 64
+    mov [rsp+0x30], eax          ; view
+    sub eax, 8
+    sub eax, 132
+    mov [rsp+0x34], eax          ; sort
+    mov eax, [rel g_toolbarY]
+    add eax, 11
+    mov [rsp+0x38], eax
+    cmp dword [rel g_multi_select], 0
+    jne .toolbar_batch_draw
+    ; 导入
+    SET_TEXT g_font_icon_14, g_clr_text2, FLAG_CENTER, 26
+    lea rcx, [rel s_ico_upload]
+    mov edx, [rsp+0x24]
+    mov r8d, [rsp+0x38]
+    mov r9d, 18
+    call text_line
+    SET_TEXT g_font_12, g_clr_text2, FLAG_LEFT, 26
+    lea rcx, [rel s_import]
+    mov edx, [rsp+0x24]
+    add edx, 22
+    mov r8d, [rsp+0x38]
+    mov r9d, 30
+    call text_line
+    ; 随机
+    SET_TEXT g_font_icon_14, g_clr_text2, FLAG_CENTER, 26
+    lea rcx, [rel s_ico_shuffle]
+    mov edx, [rsp+0x28]
+    mov r8d, [rsp+0x38]
+    mov r9d, 18
+    call text_line
+    SET_TEXT g_font_12, g_clr_text2, FLAG_LEFT, 26
+    lea rcx, [rel s_random]
+    mov edx, [rsp+0x28]
+    add edx, 22
+    mov r8d, [rsp+0x38]
+    mov r9d, 30
+    call text_line
+    ; 播放全部
+    SET_TEXT g_font_icon_14, g_clr_text2, FLAG_CENTER, 26
+    lea rcx, [rel s_ico_play]
+    mov edx, [rsp+0x2C]
+    mov r8d, [rsp+0x38]
+    mov r9d, 18
+    call text_line
+    SET_TEXT g_font_12, g_clr_text2, FLAG_LEFT, 26
+    lea rcx, [rel s_play_all]
+    mov edx, [rsp+0x2C]
+    add edx, 22
+    mov r8d, [rsp+0x38]
+    mov r9d, 60
+    call text_line
+    ; 视图切换：当前为列表视图（网格视图未实现，不绘制可点击假图标）
+    mov rcx, [rsp+0x30]
+    mov edx, [rel g_toolbarY]
+    add edx, 10
+    mov r8d, 28
+    mov r9d, 28
+    mov r10d, 5
+    mov r11d, [rel g_clr_accent_soft]
+    call round_fill
+    SET_TEXT g_font_icon_14, g_clr_accent, FLAG_CENTER, 26
+    lea rcx, [rel s_ico_list]
+    mov edx, [rsp+0x30]
+    mov r8d, [rsp+0x38]
+    mov r9d, 28
+    call text_line
+    ; 排序
+    SET_TEXT g_font_icon_14, g_clr_text2, FLAG_CENTER, 26
+    lea rcx, [rel s_ico_sort]
+    mov edx, [rsp+0x34]
+    mov r8d, [rsp+0x38]
+    mov r9d, 18
+    call text_line
+    SET_TEXT g_font_12, g_clr_text2, FLAG_LEFT, 26
+    lea rdx, [rel sort_labels]
+    mov eax, [rel g_sort_mode]
+    mov rcx, [rdx+rax*8]
+    mov edx, [rsp+0x34]
+    add edx, 22
+    mov r8d, [rsp+0x38]
+    mov r9d, 110
+    call text_line
+    ; 多选入口
+    SET_TEXT g_font_12, g_clr_text2, FLAG_CENTER, 26
+    lea rcx, [rel s_ui_multi]
+    mov edx, [rel g_btn_multi_x]
+    mov r8d, [rel g_toolbarY]
+    add r8d, 11
+    mov r9d, 58
+    call text_line
+    jmp .toolbar_draw_done
+.toolbar_batch_draw:
+    call draw_batch_toolbar
+.toolbar_draw_done:
+    ; 表格列位置
+    mov eax, [rel g_centerX]
+    add eax, 14
+    mov [rsp+0x3C], eax          ; xIndex
+    add eax, 44
+    mov [rsp+0x40], eax          ; xTitle
+    mov eax, [rel g_centerW]
+    sub eax, 654
+    mov edx, [rel g_col_artist_w]
+    sub edx, 160
+    sub eax, edx
+    mov edx, [rel g_col_album_w]
+    sub edx, 170
+    sub eax, edx
+    mov edx, [rel g_col_duration_w]
+    sub edx, 64
+    sub eax, edx
+    mov edx, [rel g_col_format_w]
+    sub edx, 104
+    sub eax, edx
+    cmp eax, 60
+    jge .title_ok
+    mov eax, 60
+.title_ok:
+    mov [rsp+0x44], eax          ; titleW
+    mov edx, [rsp+0x40]
+    add edx, eax
+    add edx, 10
+    mov [rsp+0x48], edx          ; xArtist
+    mov [rel g_col_artist_x], edx
+    add edx, [rel g_col_artist_w]
+    mov [rsp+0x4C], edx          ; xAlbum
+    mov [rel g_col_album_x], edx
+    add edx, [rel g_col_album_w]
+    mov [rsp+0x50], edx          ; xDuration
+    mov [rel g_col_duration_x], edx
+    add edx, [rel g_col_duration_w]
+    mov [rsp+0x54], edx          ; xFormat
+    mov [rel g_col_format_x], edx
+    add edx, [rel g_col_format_w]
+    mov [rsp+0x58], edx          ; xHeart
+    mov [rel g_col_heart_x], edx
+    add edx, 42
+    mov [rsp+0x5C], edx          ; xMore
+    mov [rel g_col_more_x], edx
+    mov eax, [rsp+0x3C]
+    mov [rel g_col_index_x], eax
+    mov eax, [rsp+0x40]
+    mov [rel g_col_title_x], eax
+    mov eax, [rsp+0x44]
+    mov [rel g_col_title_w], eax
+    ; 表头
+    SET_TEXT g_font_11, g_clr_text3, FLAG_LEFT, 22
+    mov r8d, [rel g_tableHeadY]
+    add r8d, 4
+    lea rcx, [rel s_col_song]
+    mov edx, [rsp+0x40]
+    mov r9d, [rsp+0x44]
+    call text_line
+    mov r8d, [rel g_tableHeadY]
+    add r8d, 4
+    lea rcx, [rel s_col_artist]
+    mov edx, [rsp+0x48]
+    mov r9d, [rel g_col_artist_w]
+    sub r9d, 20
+    call text_line
+    mov r8d, [rel g_tableHeadY]
+    add r8d, 4
+    lea rcx, [rel s_col_album]
+    mov edx, [rsp+0x4C]
+    mov r9d, [rel g_col_album_w]
+    sub r9d, 20
+    call text_line
+    mov r8d, [rel g_tableHeadY]
+    add r8d, 4
+    lea rcx, [rel s_col_duration]
+    mov edx, [rsp+0x50]
+    mov r9d, [rel g_col_duration_w]
+    sub r9d, 14
+    call text_line
+    mov r8d, [rel g_tableHeadY]
+    add r8d, 4
+    lea rcx, [rel s_col_format]
+    mov edx, [rsp+0x54]
+    mov r9d, [rel g_col_format_w]
+    sub r9d, 14
+    call text_line
+    ; 表头下边线
+    mov r10d, [rel g_clr_border]
+    mov rcx, [rel g_centerX]
+    mov rdx, [rel g_tableHeadY]
+    add edx, TABLE_HEAD_H
+    sub edx, 1
+    mov r8d, [rel g_centerW]
+    mov r9d, 1
+    call fill_rect
+    cmp dword [rel g_view_count], 0
+    jne .has_rows
+    SET_TEXT g_font_13, g_clr_text3, FLAG_CENTER, 30
+    lea rcx, [rel s_no_tracks]
+    cmp dword [rel g_view], VIEW_USER_BASE
+    jb .empty_label
+    lea rcx, [rel s_playlist_empty_hint]
+.empty_label:
+    mov edx, [rel g_centerX]
+    mov r8d, [rel g_rowStartY]
+    add r8d, 40
+    mov r9d, [rel g_centerW]
+    call text_line
+    cmp dword [rel g_view], VIEW_USER_BASE
+    jae .rows_done
+    ; 空库引导：说明 + 导入文件 / 导入文件夹
+    SET_TEXT g_font_12, g_clr_text3, FLAG_CENTER, 20
+    lea rcx, [rel s_empty_import_hint]
+    mov edx, [rel g_centerX]
+    mov r8d, [rel g_rowStartY]
+    add r8d, 68
+    mov r9d, [rel g_centerW]
+    call text_line
+    mov eax, [rel g_centerW]
+    sub eax, 252
+    sar eax, 1
+    add eax, [rel g_centerX]
+    mov [rsp+0x78], eax
+    mov ecx, eax
+    mov edx, [rel g_rowStartY]
+    add edx, 106
+    mov [rsp+0x7C], edx
+    mov r8d, 120
+    mov r9d, 34
+    lea r10, [rel s_empty_import_file]
+    xor r11d, r11d
+    call draw_set_button
+    mov eax, [rsp+0x78]
+    mov [rel g_empty_import_rect], eax
+    mov edx, [rsp+0x7C]
+    mov [rel g_empty_import_rect+4], edx
+    add eax, 120
+    mov [rel g_empty_import_rect+8], eax
+    add edx, 34
+    mov [rel g_empty_import_rect+12], edx
+    mov eax, [rsp+0x78]
+    add eax, 132
+    mov ecx, eax
+    mov edx, [rsp+0x7C]
+    mov r8d, 120
+    mov r9d, 34
+    lea r10, [rel s_empty_import_folder]
+    xor r11d, r11d
+    call draw_set_button
+    mov eax, [rsp+0x78]
+    add eax, 132
+    mov [rel g_empty_folder_rect], eax
+    mov edx, [rsp+0x7C]
+    mov [rel g_empty_folder_rect+4], edx
+    add eax, 120
+    mov [rel g_empty_folder_rect+8], eax
+    add edx, 34
+    mov [rel g_empty_folder_rect+12], edx
+    jmp .rows_done
+.has_rows:
+    ; 行循环（逐行调用共享行绘制函数）
+    mov eax, [rel g_view_count]
+    sub eax, [rel g_scroll_top]
+    mov ecx, [rel g_visible_rows]
+    cmp eax, ecx
+    jle .row_limit_ok
+    mov eax, ecx
+.row_limit_ok:
+    mov [rsp+0x70], eax
+    mov dword [rsp+0x60], 0
+.row_loop:
+    mov eax, [rsp+0x60]
+    cmp eax, [rsp+0x70]
+    jge .rows_done
+    mov ecx, eax
+    call draw_list_row
+    inc dword [rsp+0x60]
+    jmp .row_loop
+.rows_done:
+    add rsp, 0x88
+    ret
+
+; ecx = 可见行槽位（0 起，相对 g_scroll_top）；重绘单行背景/分隔线/内容
+draw_list_row:
+    sub rsp, 0x88
+    mov [rsp+0x5C], ecx
+    mov eax, [rel g_scroll_top]
+    add eax, ecx
+    cmp eax, [rel g_view_count]
+    jge .done
+    mov [rsp+0x20], eax
+    lea rdx, [rel g_view_order]
+    mov eax, [rdx+rax*4]
+    mov [rsp+0x24], eax
+    imul eax, TRACK_SIZE
+    lea rdx, [rel g_tracks]
+    add rax, rdx
+    mov [rsp+0x30], rax
+    mov eax, ecx
+    imul eax, dword [rel g_row_h]
+    add eax, [rel g_rowStartY]
+    mov [rsp+0x28], eax
+    ; 整行背景（同时清除旧悬停/旧当前高亮）
+    mov r10d, [rel g_clr_content]
+    mov eax, [rsp+0x24]
+    cmp eax, [rel g_current]
+    je .bg_current
+    cmp eax, [rel g_hover_row]
+    je .bg_hover
+    jmp .bg_draw
+.bg_current:
+    mov r10d, [rel g_clr_playing]
+    jmp .bg_draw
+.bg_hover:
+    mov r10d, [rel g_clr_hover]
+.bg_draw:
+    mov rcx, [rel g_centerX]
+    mov edx, [rsp+0x28]
+    mov r8d, [rel g_centerW]
+    mov r9d, [rel g_row_h]
+    call fill_rect
+    ; 分隔线
+    mov r10d, [rel g_clr_rowborder]
+    mov rcx, [rel g_centerX]
+    mov edx, [rsp+0x28]
+    add edx, [rel g_row_h]
+    sub edx, 1
+    mov r8d, [rel g_centerW]
+    mov r9d, 1
+    call fill_rect
+    mov eax, [rel g_row_pad]
+    add [rsp+0x28], eax
+    mov eax, [rel g_col_index_x]
+    mov [rsp+0x38], eax
+    mov eax, [rel g_col_title_x]
+    mov [rsp+0x3C], eax
+    mov eax, [rel g_col_title_w]
+    mov [rsp+0x40], eax
+    mov eax, [rel g_col_artist_x]
+    mov [rsp+0x44], eax
+    mov eax, [rel g_col_album_x]
+    mov [rsp+0x48], eax
+    mov eax, [rel g_col_duration_x]
+    mov [rsp+0x4C], eax
+    mov eax, [rel g_col_format_x]
+    mov [rsp+0x50], eax
+    mov eax, [rel g_col_heart_x]
+    mov [rsp+0x54], eax
+    mov eax, [rel g_col_more_x]
+    mov [rsp+0x58], eax
+    ; 索引 / 当前曲目图标；多选模式下改为复选框
+    cmp dword [rel g_multi_select], 0
+    je .idx_normal
+    ; 复选框与序号列中心对齐，并与行内容垂直中心对齐
+    mov eax, [rsp+0x38]
+    add eax, 10
+    mov [rsp+0x64], eax
+    mov eax, [rsp+0x28]
+    add eax, 12
+    mov [rsp+0x68], eax
+    mov rcx, [rsp+0x64]
+    mov edx, [rsp+0x68]
+    mov r8d, 14
+    mov r9d, 14
+    mov r10d, 4
+    mov r11d, [rel g_clr_input]
+    call round_fill
+    mov rcx, [rsp+0x64]
+    mov edx, [rsp+0x68]
+    mov r8d, 14
+    mov r9d, 14
+    mov r10d, 4
+    mov r11d, [rel g_clr_text3]
+    call round_outline
+    mov eax, [rsp+0x24]
+    lea r8, [rel g_checked_tracks]
+    cmp byte [r8+rax], 0
+    je .idx_done
+    mov rcx, [rsp+0x64]
+    mov edx, [rsp+0x68]
+    mov r8d, 14
+    mov r9d, 14
+    mov r10d, 4
+    mov r11d, [rel g_clr_accent]
+    call round_fill
+    SET_TEXT g_font_icon_14, g_clr_white, FLAG_CENTER, 18
+    lea rcx, [rel s_ico_checkmark]
+    mov edx, [rsp+0x64]
+    mov r8d, [rsp+0x68]
+    sub r8d, 2
+    mov r9d, 14
+    call text_line
+    jmp .idx_done
+.idx_normal:
+    mov eax, [rsp+0x24]
+    cmp eax, [rel g_current]
+    je .idx_icon
+    lea rcx, [rel index_labels]
+    mov edx, [rsp+0x20]
+    mov rax, [rcx+rdx*8]
+    mov rcx, rax
+    SET_TEXT g_font_11, g_clr_text3, FLAG_CENTER, 24
+    mov edx, [rsp+0x38]
+    mov r8d, [rsp+0x28]
+    add r8d, 7
+    mov r9d, 34
+    call text_line
+    jmp .idx_done
+.idx_icon:
+    mov eax, [rel g_playing]
+    lea rcx, [rel s_ico_play]
+    test eax, eax
+    jz .idx_glyph
+    lea rcx, [rel s_ico_pause]
+.idx_glyph:
+    SET_TEXT g_font_icon_16, g_clr_accent, FLAG_CENTER, 24
+    mov edx, [rsp+0x38]
+    mov r8d, [rsp+0x28]
+    add r8d, 7
+    mov r9d, 34
+    call text_line
+.idx_done:
+    ; 封面占位
+    mov rax, [rsp+0x30]
+    mov r11d, [rax+48]
+    mov rcx, [rsp+0x3C]
+    mov edx, [rsp+0x28]
+    add edx, 7
+    mov r8d, 24
+    mov r9d, 24
+    mov r10d, 5
+    call round_fill
+    mov rax, [rsp+0x30]
+    mov r11d, [rax+52]
+    mov rcx, [rsp+0x3C]
+    add rcx, 6
+    mov rdx, [rsp+0x28]
+    add rdx, 13
+    mov r8d, 10
+    mov r9d, 10
+    mov r10d, 5
+    call round_fill
+    ; 歌曲名
+    mov eax, [rsp+0x24]
+    cmp eax, [rel g_current]
+    je .title_accent
+    SET_TEXT g_font_13, g_clr_text, FLAG_LEFT, 26
+    jmp .title_draw
+.title_accent:
+    SET_TEXT g_font_med_13, g_clr_accent, FLAG_LEFT, 26
+.title_draw:
+    mov rax, [rsp+0x30]
+    mov rcx, [rax]
+    mov edx, [rsp+0x3C]
+    add edx, 32
+    mov r8d, [rsp+0x28]
+    add r8d, 6
+    mov r9d, [rsp+0x40]
+    sub r9d, 32
+    call text_line
+    ; 艺术家
+    SET_TEXT g_font_12, g_clr_text2, FLAG_LEFT, 22
+    mov rax, [rsp+0x30]
+    mov rcx, [rax+8]
+    mov edx, [rsp+0x44]
+    mov r8d, [rsp+0x28]
+    add r8d, 8
+    mov r9d, [rel g_col_artist_w]
+    sub r9d, 10
+    call text_line
+    ; 专辑
+    SET_TEXT g_font_12, g_clr_text2, FLAG_LEFT, 22
+    mov rax, [rsp+0x30]
+    mov rcx, [rax+16]
+    mov edx, [rsp+0x48]
+    mov r8d, [rsp+0x28]
+    add r8d, 8
+    mov r9d, [rel g_col_album_w]
+    sub r9d, 10
+    call text_line
+    ; 时长
+    mov rax, [rsp+0x30]
+    mov ecx, [rax+32]
+    imul ecx, ecx, 10
+    lea rdx, [rel g_time_buf]
+    call format_time
+    SET_TEXT g_font_12, g_clr_text2, FLAG_LEFT, 22
+    lea rcx, [rel g_time_buf]
+    mov edx, [rsp+0x4C]
+    mov r8d, [rsp+0x28]
+    add r8d, 8
+    mov r9d, [rel g_col_duration_w]
+    sub r9d, 14
+    call text_line
+    ; 格式
+    SET_TEXT g_font_11, g_clr_text3, FLAG_LEFT, 22
+    mov rax, [rsp+0x30]
+    mov rcx, [rax+24]
+    mov edx, [rsp+0x50]
+    mov r8d, [rsp+0x28]
+    add r8d, 8
+    mov r9d, [rel g_col_format_w]
+    sub r9d, 12
+    call text_line
+    ; 收藏
+    mov rax, [rsp+0x30]
+    mov eax, [rax+60]
+    mov rdx, [rel g_font_icon_16]
+    mov [rel g_txt_font], rdx
+    test eax, eax
+    jz .heart_empty
+    lea rcx, [rel s_ico_heart_fill]
+    mov edx, [rel g_clr_heart]
+    jmp .heart_draw
+.heart_empty:
+    lea rcx, [rel s_ico_heart]
+    mov edx, [rel g_clr_text3]
+.heart_draw:
+    mov [rel g_txt_color], edx
+    mov dword [rel g_txt_flags], FLAG_CENTER
+    mov dword [rel g_txt_h], 24
+    mov edx, [rsp+0x54]
+    mov r8d, [rsp+0x28]
+    add r8d, 7
+    mov r9d, 30
+    call text_line
+    ; 更多
+    SET_TEXT g_font_icon_16, g_clr_text3, FLAG_CENTER, 24
+    lea rcx, [rel s_ico_more]
+    mov edx, [rsp+0x58]
+    mov r8d, [rsp+0x28]
+    add r8d, 7
+    mov r9d, 30
+    call text_line
+.done:
+    add rsp, 0x88
+    ret
+
+draw_right_panel:
+    sub rsp, 0x78
+    mov eax, [rel g_rightW]
+    test eax, eax
+    jz .done
+    ; tabs
+    mov edx, [rel g_rightX]
+    add edx, 14
+    cmp dword [rel g_panel_tab], 0
+    jne .tab_lyrics_off
+    SET_TEXT g_font_med_13, g_clr_accent, FLAG_LEFT, 22
+    jmp .tab_lyrics_style
+.tab_lyrics_off:
+    SET_TEXT g_font_12, g_clr_text3, FLAG_LEFT, 22
+.tab_lyrics_style:
+    mov r8d, TITLEBAR_H
+    add r8d, 7
+    lea rcx, [rel s_tab_lyrics]
+    mov r9d, 40
+    call text_line
+    mov edx, [rel g_rightX]
+    add edx, 58
+    cmp dword [rel g_panel_tab], 1
+    jne .tab_queue_off
+    SET_TEXT g_font_med_13, g_clr_accent, FLAG_LEFT, 22
+    jmp .tab_queue_style
+.tab_queue_off:
+    SET_TEXT g_font_12, g_clr_text3, FLAG_LEFT, 22
+.tab_queue_style:
+    mov r8d, TITLEBAR_H
+    add r8d, 7
+    lea rcx, [rel s_tab_queue]
+    mov r9d, 40
+    call text_line
+    mov edx, [rel g_rightX]
+    add edx, 102
+    cmp dword [rel g_panel_tab], 2
+    jne .tab_info_off
+    SET_TEXT g_font_med_13, g_clr_accent, FLAG_LEFT, 22
+    jmp .tab_info_style
+.tab_info_off:
+    SET_TEXT g_font_12, g_clr_text3, FLAG_LEFT, 22
+.tab_info_style:
+    mov r8d, TITLEBAR_H
+    add r8d, 7
+    lea rcx, [rel s_tab_info]
+    mov r9d, 40
+    call text_line
+    ; active underline
+    mov r10d, [rel g_clr_accent]
+    mov ecx, [rel g_rightX]
+    add ecx, 16
+    mov eax, [rel g_panel_tab]
+    imul eax, eax, 44
+    add ecx, eax
+    mov edx, TITLEBAR_H
+    add edx, 33
+    mov r8d, 24
+    mov r9d, 2
+    call fill_rect
+    ; bottom border
+    mov r10d, [rel g_clr_border]
+    mov rcx, [rel g_rightX]
+    mov edx, TITLEBAR_H
+    add edx, 36
+    sub edx, 1
+    mov r8d, [rel g_rightW]
+    mov r9d, 1
+    call fill_rect
+    ; close icon
+    SET_TEXT g_font_icon_14, g_clr_text3, FLAG_CENTER, 22
+    lea rcx, [rel s_ico_close]
+    mov edx, [rel g_rightX]
+    add edx, [rel g_rightW]
+    sub edx, 32
+    mov r8d, TITLEBAR_H
+    add r8d, 7
+    mov r9d, 20
+    call text_line
+
+    ; track data
+    call current_track
+    mov [rsp+0x38], rax
+    ; title
+    mov rax, [rsp+0x38]
+    mov rcx, [rax]
+    SET_TEXT g_font_med_13, g_clr_text, FLAG_LEFT, 22
+    mov edx, [rel g_rightX]
+    add edx, 14
+    mov r8d, TITLEBAR_H
+    add r8d, 46
+    mov r9d, [rel g_rightW]
+    sub r9d, 52
+    call text_line
+    ; artist
+    mov rax, [rsp+0x38]
+    mov rcx, [rax+8]
+    SET_TEXT g_font_11, g_clr_text2, FLAG_LEFT, 18
+    mov edx, [rel g_rightX]
+    add edx, 14
+    mov r8d, TITLEBAR_H
+    add r8d, 66
+    mov r9d, [rel g_rightW]
+    sub r9d, 32
+    call text_line
+    ; edit icon（仅歌词标签页）
+    cmp dword [rel g_panel_tab], 0
+    jne .skip_edit
+    SET_TEXT g_font_icon_14, g_clr_text3, FLAG_CENTER, 22
+    lea rcx, [rel s_ico_edit]
+    mov edx, [rel g_rightX]
+    add edx, [rel g_rightW]
+    sub edx, 32
+    mov r8d, TITLEBAR_H
+    add r8d, 46
+    mov r9d, 20
+    call text_line
+.skip_edit:
+
+    cmp dword [rel g_panel_tab], 1
+    je .queue_body
+    cmp dword [rel g_panel_tab], 2
+    je .info_body
+    ; lyrics data
+    call lyrics_prepare_current
+    mov rax, [rsp+0x38]
+    mov ecx, [rax+36]
+    mov [rsp+0x2C], ecx
+    mov rax, [rax+40]
+    mov [rsp+0x30], rax
+    cmp dword [rel g_lrc_custom], 0
+    je .lyrics_source_ready
+    mov ecx, [rel g_lrc_count]
+    mov [rsp+0x2C], ecx
+    lea rax, [rel g_lrc_lines]
+    mov [rsp+0x30], rax
+.lyrics_source_ready:
+    mov dword [rsp+0x20], -1
+    test ecx, ecx
+    jz .no_lyrics
+    xor ecx, ecx
+.find_loop:
+    mov eax, ecx
+    cmp eax, [rsp+0x2C]
+    jge .find_done
+    mov rdx, [rsp+0x30]
+    mov r8d, eax
+    shl r8d, 4
+    add rdx, r8
+    mov r8d, [rdx]
+    cmp r8d, [rel g_pos_tenths]
+    jg .find_done
+    mov [rsp+0x20], eax
+    inc ecx
+    jmp .find_loop
+.find_done:
+    mov eax, [rsp+0x20]
+    cmp eax, 0
+    jl .lyrics_start_zero
+    sub eax, 5
+    jns .lyrics_start_set
+    xor eax, eax
+    jmp .lyrics_start_set
+.lyrics_start_zero:
+    xor eax, eax
+.lyrics_start_set:
+    mov [rsp+0x28], eax
+    mov dword [rsp+0x24], TITLEBAR_H + 36 + 62
+.lyric_loop:
+    mov eax, [rsp+0x24]
+    mov edx, [rel g_playerY]
+    sub edx, 24
+    cmp eax, edx
+    jge .done
+    mov eax, [rsp+0x28]
+    cmp eax, [rsp+0x2C]
+    jge .done
+    mov dword [rsp+0x48], 32
+    cmp eax, [rsp+0x20]
+    jne .not_current
+    mov dword [rsp+0x48], 38
+    ; current highlight
+    mov rcx, [rel g_rightX]
+    add ecx, 10
+    mov edx, [rsp+0x24]
+    add edx, 2
+    mov r8d, [rel g_rightW]
+    sub r8d, 20
+    mov r9d, 34
+    mov r10d, 5
+    mov r11d, [rel g_clr_accent_soft]
+    call round_fill
+    SET_TEXT g_font_med_16, g_clr_accent, FLAG_LEFT, 34
+    jmp .draw_lyric
+.not_current:
+    SET_TEXT g_font_12, g_clr_text3, FLAG_LEFT, 30
+.draw_lyric:
+    mov edx, [rsp+0x28]
+    mov rax, rdx
+    shl rax, 4
+    add rax, [rsp+0x30]
+    mov rcx, [rax+8]
+    mov edx, [rel g_rightX]
+    add edx, 14
+    mov r8d, [rsp+0x24]
+    add r8d, 2
+    mov r9d, [rel g_rightW]
+    sub r9d, 28
+    call text_line
+    mov eax, [rsp+0x48]
+    add [rsp+0x24], eax
+    inc dword [rsp+0x28]
+    jmp .lyric_loop
+.no_lyrics:
+    SET_TEXT g_font_12, g_clr_text3, FLAG_LEFT, 26
+    lea rcx, [rel s_now_unknown]
+    mov edx, [rel g_rightX]
+    add edx, 14
+    mov r8d, TITLEBAR_H
+    add r8d, 96
+    mov r9d, [rel g_rightW]
+    sub r9d, 28
+    call text_line
+.queue_body:
+    cmp dword [rel g_panel_tab], 1
+    jne .info_body
+    call draw_right_queue
+    jmp .done
+.info_body:
+    cmp dword [rel g_panel_tab], 2
+    jne .done
+    call draw_right_info
+.done:
+    add rsp, 0x78
+    ret
+
+
+; 绘制音量滑条、滑块与音量/静音图标
+draw_player_volume:
+    sub rsp, 0x38
+    mov eax, [rel g_playerY]
+    mov [rsp+0x24], eax
+    mov eax, [rel g_clientW]
+    sub eax, 240
+    mov [rsp+0x20], eax
+    mov rcx, rax
+    mov edx, [rsp+0x24]
+    add edx, 30
+    mov r8d, 88
+    mov r9d, 4
+    mov r10d, 2
+    mov r11d, [rel g_clr_divider]
+    call round_fill
+    mov eax, [rel g_volume]
+    imul eax, eax, 88
+    xor edx, edx
+    mov ecx, 100
+    div ecx
+    mov [rsp+0x28], eax
+    test eax, eax
+    jz .no_fill
+    mov rcx, [rsp+0x20]
+    mov edx, [rsp+0x24]
+    add edx, 30
+    mov r8d, eax
+    mov r9d, 4
+    mov r10d, 2
+    mov r11d, [rel g_clr_accent]
+    call round_fill
+.no_fill:
+    mov eax, [rsp+0x28]
+    add eax, [rsp+0x20]
+    sub eax, 5
+    mov rcx, rax
+    mov edx, [rsp+0x24]
+    add edx, 27
+    mov r8d, 10
+    mov r9d, 10
+    mov r10d, 5
+    mov r11d, [rel g_clr_accent]
+    call round_fill
+    SET_TEXT g_font_icon_16, g_clr_text2, FLAG_CENTER, 28
+    lea rcx, [rel s_ico_volume]
+    cmp dword [rel g_muted], 0
+    je .icon
+    lea rcx, [rel s_ico_mute]
+.icon:
+    mov edx, [rel g_clientW]
+    sub edx, 130
+    mov r8d, [rsp+0x24]
+    add r8d, 18
+    mov r9d, 26
+    call text_line
+    add rsp, 0x38
+    ret
+
+; 高频刷新快速路径：只重绘底部播放条区域
+; 音量区局部刷新
+draw_volume_only:
+    sub rsp, 0x28
+    mov r10d, [rel g_clr_content]
+    mov ecx, [rel g_clientW]
+    sub ecx, 246
+    mov edx, [rel g_playerY]
+    add edx, 17
+    mov r8d, 146
+    mov r9d, 29
+    call fill_rect
+    call draw_player_volume
+    add rsp, 0x28
+    ret
+
+draw_progress_only:
+    sub rsp, 0x28
+    mov r10d, [rel g_clr_content]
+    mov ecx, [rel g_clientW]
+    shr ecx, 1
+    sub ecx, 262
+    mov edx, [rel g_playerY]
+    add edx, 41
+    mov r8d, 528
+    mov r9d, PLAYER_H - 41
+    call fill_rect
+    call draw_player_progress
+    add rsp, 0x28
+    ret
+
+; 只绘制播放进度条、AB 标记与时间文本
+draw_player_progress:
+    sub rsp, 0x68
+    call current_track
+    mov [rsp+0x20], rax
+    mov eax, [rel g_clientW]
+    shr eax, 1
+    mov [rsp+0x28], eax
+    mov eax, [rel g_playerY]
+    mov [rsp+0x2C], eax
+    mov eax, [rsp+0x28]
+    sub eax, 210
+    mov [rsp+0x30], eax
+    mov eax, [rsp+0x2C]
+    add eax, 48
+    mov [rsp+0x34], eax
+    mov rcx, [rsp+0x30]
+    mov edx, [rsp+0x34]
+    mov r8d, 420
+    mov r9d, 4
+    mov r10d, 2
+    mov r11d, [rel g_clr_divider]
+    call round_fill
+    mov rax, [rsp+0x20]
+    mov ecx, [rax+32]
+    imul ecx, ecx, 10
+    mov [rsp+0x38], ecx
+    test ecx, ecx
+    jz .no_fill
+    mov edx, [rel g_pos_tenths]
+    mov eax, 420
+    imul eax, edx
+    xor edx, edx
+    div ecx
+    cmp eax, 420
+    jbe .width_ok
+    mov eax, 420
+.width_ok:
+    test eax, eax
+    jz .no_fill
+    mov rcx, [rsp+0x30]
+    mov edx, [rsp+0x34]
+    mov r8d, eax
+    mov r9d, 4
+    mov r10d, 2
+    mov r11d, [rel g_clr_accent]
+    call round_fill
+.no_fill:
+    mov ecx, [rsp+0x38]
+    test ecx, ecx
+    jz .no_ab
+    mov eax, [rel g_ab_track]
+    cmp eax, [rel g_current]
+    jne .no_ab
+    mov edx, [rel g_ab_a]
+    cmp edx, 0
+    jl .ab_b
+    mov eax, edx
+    imul eax, 420
+    xor edx, edx
+    div ecx
+    add eax, [rsp+0x30]
+    mov rcx, rax
+    mov edx, [rsp+0x34]
+    sub edx, 3
+    mov r8d, 2
+    mov r9d, 10
+    mov r10d, [rel g_clr_accent]
+    call fill_rect
+.ab_b:
+    mov edx, [rel g_ab_b]
+    cmp edx, 0
+    jl .no_ab
+    mov ecx, [rsp+0x38]
+    mov eax, edx
+    imul eax, 420
+    xor edx, edx
+    div ecx
+    add eax, [rsp+0x30]
+    mov rcx, rax
+    mov edx, [rsp+0x34]
+    sub edx, 3
+    mov r8d, 2
+    mov r9d, 10
+    mov r10d, [rel g_clr_heart]
+    call fill_rect
+.no_ab:
+    mov ecx, [rel g_pos_tenths]
+    lea rdx, [rel g_time_buf]
+    call format_time
+    SET_TEXT g_font_11, g_clr_text3, FLAG_RIGHT, 20
+    lea rcx, [rel g_time_buf]
+    mov edx, [rsp+0x30]
+    sub edx, 44
+    mov r8d, [rsp+0x2C]
+    add r8d, 38
+    mov r9d, 38
+    call text_line
+    mov rax, [rsp+0x20]
+    mov ecx, [rax+32]
+    imul ecx, ecx, 10
+    lea rdx, [rel g_time_buf]
+    call format_time
+    SET_TEXT g_font_11, g_clr_text3, FLAG_LEFT, 20
+    lea rcx, [rel g_time_buf]
+    mov edx, [rsp+0x30]
+    add edx, 426
+    mov r8d, [rsp+0x2C]
+    add r8d, 38
+    mov r9d, 44
+    call text_line
+    add rsp, 0x68
+    ret
+
+draw_playback_only:
+    sub rsp, 0x28
+    mov r10d, [rel g_clr_content]
+    xor ecx, ecx
+    mov edx, [rel g_playerY]
+    mov r8d, [rel g_clientW]
+    mov r9d, PLAYER_H
+    call fill_rect
+    mov r10d, [rel g_clr_border]
+    xor ecx, ecx
+    mov edx, [rel g_playerY]
+    mov r8d, [rel g_clientW]
+    mov r9d, 1
+    call fill_rect
+    call draw_player_bar
+    add rsp, 0x28
+    ret
+
+draw_player_bar:
+    sub rsp, 0x78
+    call current_track
+    mov [rsp+0x20], rax
+    mov eax, [rel g_clientW]
+    shr eax, 1
+    mov [rsp+0x28], eax
+    mov eax, [rel g_playerY]
+    mov [rsp+0x2C], eax
+    ; 封面
+    mov rcx, 14
+    mov edx, [rsp+0x2C]
+    add edx, 13
+    mov r8d, 42
+    mov r9d, 42
+    call cover_draw_current
+    test eax, eax
+    jnz .pb_cover_ready
+    mov rax, [rsp+0x20]
+    mov r11d, [rax+48]
+    mov rcx, 14
+    mov edx, [rsp+0x2C]
+    add edx, 13
+    mov r8d, 42
+    mov r9d, 42
+    mov r10d, 7
+    call round_fill
+    mov rax, [rsp+0x20]
+    mov r11d, [rax+52]
+    mov rcx, 28
+    mov edx, [rsp+0x2C]
+    add edx, 25
+    mov r8d, 18
+    mov r9d, 18
+    mov r10d, 9
+    call round_fill
+.pb_cover_ready:
+    ; 歌名
+    SET_TEXT g_font_med_13, g_clr_text, FLAG_LEFT, 20
+    mov rax, [rsp+0x20]
+    mov rcx, [rax]
+    mov edx, 68
+    mov r8d, [rsp+0x2C]
+    add r8d, 10
+    mov r9d, 155
+    call text_line
+    ; 空库时明确标记当前播放栏为演示曲目
+    cmp dword [rel g_track_count], TRACK_COUNT
+    jg .pb_no_demo_badge
+    mov rcx, 124
+    mov edx, [rsp+0x2C]
+    add edx, 14
+    mov r8d, 36
+    mov r9d, 20
+    mov r10d, 10
+    mov r11d, [rel g_clr_sidebar]
+    call round_fill
+    mov rcx, 124
+    mov edx, [rsp+0x2C]
+    add edx, 14
+    mov r8d, 36
+    mov r9d, 20
+    mov r10d, 10
+    mov r11d, [rel g_clr_card_border]
+    call round_outline
+    SET_TEXT g_font_11, g_clr_text2, FLAG_CENTER, 20
+    lea rcx, [rel s_demo_badge]
+    mov edx, 124
+    mov r8d, [rsp+0x2C]
+    add r8d, 14
+    mov r9d, 36
+    call text_line
+.pb_no_demo_badge:
+    ; 艺术家
+    SET_TEXT g_font_11, g_clr_text2, FLAG_LEFT, 18
+    mov rax, [rsp+0x20]
+    mov rcx, [rax+8]
+    mov edx, 68
+    mov r8d, [rsp+0x2C]
+    add r8d, 30
+    mov r9d, 155
+    call text_line
+    ; 收藏按钮
+    mov rax, [rsp+0x20]
+    movzx eax, byte [rax+60]
+    mov rdx, [rel g_font_icon_16]
+    mov [rel g_txt_font], rdx
+    test eax, eax
+    jz .pb_heart_empty
+    lea rcx, [rel s_ico_heart_fill]
+    mov edx, [rel g_clr_heart]
+    jmp .pb_heart_color
+.pb_heart_empty:
+    lea rcx, [rel s_ico_heart]
+    mov edx, [rel g_clr_text3]
+.pb_heart_color:
+    mov [rel g_txt_color], edx
+    mov dword [rel g_txt_flags], FLAG_CENTER
+    mov dword [rel g_txt_h], 26
+    mov edx, 240
+    mov r8d, [rsp+0x2C]
+    add r8d, 19
+    mov r9d, 26
+    call text_line
+
+    ; 控制区
+    mov eax, [rsp+0x28]
+    mov [rsp+0x30], eax
+    SET_TEXT g_font_icon_16, g_clr_text2, FLAG_CENTER, 28
+    lea rcx, [rel s_ico_shuffle]
+    mov edx, [rsp+0x28]
+    sub edx, 110
+    mov r8d, [rsp+0x2C]
+    add r8d, 10
+    mov r9d, 28
+    call text_line
+    lea rcx, [rel s_ico_prev]
+    mov edx, [rsp+0x28]
+    sub edx, 68
+    mov r8d, [rsp+0x2C]
+    add r8d, 10
+    mov r9d, 28
+    call text_line
+    ; 播放按钮：抗锯齿圆形
+    mov rcx, [rsp+0x28]
+    sub ecx, 16
+    mov edx, [rsp+0x2C]
+    add edx, 8
+    mov r8d, 32
+    mov r9d, 32
+    mov r10d, 16
+    mov r11d, [rel g_clr_accent]
+    call fill_circle_aa
+    ; 播放图标
+    SET_TEXT g_font_icon_16, g_clr_white, FLAG_CENTER, 32
+    lea rcx, [rel s_ico_play]
+    cmp dword [rel g_playing], 0
+    je .pb_play_icon
+    lea rcx, [rel s_ico_pause]
+.pb_play_icon:
+    mov edx, [rsp+0x28]
+    sub edx, 16
+    mov r8d, [rsp+0x2C]
+    add r8d, 8
+    mov r9d, 32
+    call text_line
+    ; 下一首 / 循环
+    SET_TEXT g_font_icon_16, g_clr_text2, FLAG_CENTER, 28
+    lea rcx, [rel s_ico_next]
+    mov edx, [rsp+0x28]
+    add edx, 40
+    mov r8d, [rsp+0x2C]
+    add r8d, 10
+    mov r9d, 28
+    call text_line
+    cmp dword [rel g_repeat_mode], 0
+    je .pb_repeat_all
+    cmp dword [rel g_repeat_mode], 1
+    je .pb_repeat_one
+    SET_TEXT g_font_icon_16, g_clr_text2, FLAG_CENTER, 28
+    lea rcx, [rel s_ico_repeat_all]
+    jmp .pb_repeat_draw
+.pb_repeat_all:
+    SET_TEXT g_font_icon_16, g_clr_accent, FLAG_CENTER, 28
+    lea rcx, [rel s_ico_repeat_all]
+    jmp .pb_repeat_draw
+.pb_repeat_one:
+    SET_TEXT g_font_icon_16, g_clr_accent, FLAG_CENTER, 28
+    lea rcx, [rel s_ico_repeat_one]
+.pb_repeat_draw:
+    mov edx, [rsp+0x28]
+    add edx, 82
+    mov r8d, [rsp+0x2C]
+    add r8d, 10
+    mov r9d, 28
+    call text_line
+
+    ; 进度条
+    mov eax, [rsp+0x28]
+    sub eax, 210
+    mov [rsp+0x34], eax
+    mov eax, [rsp+0x2C]
+    add eax, 48
+    mov [rsp+0x38], eax
+    mov rcx, [rsp+0x34]
+    mov edx, [rsp+0x38]
+    mov r8d, 420
+    mov r9d, 4
+    mov r10d, 2
+    mov r11d, [rel g_clr_divider]
+    call round_fill
+    ; 已播放宽度
+    mov rax, [rsp+0x20]
+    mov ecx, [rax+32]
+    imul ecx, ecx, 10
+    mov [rsp+0x3C], ecx
+    mov edx, [rel g_pos_tenths]
+    mov eax, 420
+    imul eax, edx
+    xor edx, edx
+    mov ecx, [rsp+0x3C]
+    test ecx, ecx
+    jz .pb_no_progress
+    div ecx
+    mov [rsp+0x40], eax
+    test eax, eax
+    jz .pb_no_progress
+    mov rcx, [rsp+0x34]
+    mov edx, [rsp+0x38]
+    mov r8d, eax
+    mov r9d, 4
+    mov r10d, 2
+    mov r11d, [rel g_clr_accent]
+    call round_fill
+.pb_no_progress:
+    mov ecx, [rsp+0x3C]
+    test ecx, ecx
+    jz .pb_no_ab_markers
+    mov eax, [rel g_ab_track]
+    cmp eax, [rel g_current]
+    jne .pb_no_ab_markers
+    mov edx, [rel g_ab_a]
+    cmp edx, 0
+    jl .pb_ab_b_marker
+    mov eax, edx
+    imul eax, 420
+    xor edx, edx
+    div ecx
+    add eax, [rsp+0x34]
+    mov rcx, rax
+    mov edx, [rsp+0x38]
+    sub edx, 3
+    mov r8d, 2
+    mov r9d, 10
+    mov r10d, [rel g_clr_accent]
+    call fill_rect
+.pb_ab_b_marker:
+    mov edx, [rel g_ab_b]
+    cmp edx, 0
+    jl .pb_no_ab_markers
+    mov ecx, [rsp+0x3C]
+    mov eax, edx
+    imul eax, 420
+    xor edx, edx
+    div ecx
+    add eax, [rsp+0x34]
+    mov rcx, rax
+    mov edx, [rsp+0x38]
+    sub edx, 3
+    mov r8d, 2
+    mov r9d, 10
+    mov r10d, [rel g_clr_heart]
+    call fill_rect
+.pb_no_ab_markers:
+    ; 当前时间
+    mov ecx, [rel g_pos_tenths]
+    lea rdx, [rel g_time_buf]
+    call format_time
+    SET_TEXT g_font_11, g_clr_text3, FLAG_RIGHT, 20
+    lea rcx, [rel g_time_buf]
+    mov edx, [rsp+0x34]
+    sub edx, 44
+    mov r8d, [rsp+0x2C]
+    add r8d, 38
+    mov r9d, 38
+    call text_line
+    ; 总时长
+    mov rax, [rsp+0x20]
+    mov ecx, [rax+32]
+    imul ecx, ecx, 10
+    lea rdx, [rel g_time_buf]
+    call format_time
+    SET_TEXT g_font_11, g_clr_text3, FLAG_LEFT, 20
+    lea rcx, [rel g_time_buf]
+    mov edx, [rsp+0x34]
+    add edx, 426
+    mov r8d, [rsp+0x2C]
+    add r8d, 38
+    mov r9d, 44
+    call text_line
+
+    call draw_player_volume
+
+    ; 歌词按钮：右侧面板打开时突出
+    mov eax, [rel g_rightW]
+    test eax, eax
+    jz .pb_lyrics_off
+    mov eax, [rel g_clr_accent]
+    jmp .pb_lyrics_color
+.pb_lyrics_off:
+    mov eax, [rel g_clr_text2]
+.pb_lyrics_color:
+    mov rdx, [rel g_font_icon_16]
+    mov [rel g_txt_font], rdx
+    mov [rel g_txt_color], eax
+    mov dword [rel g_txt_flags], FLAG_CENTER
+    mov dword [rel g_txt_h], 28
+    lea rcx, [rel s_ico_lyrics]
+    mov edx, [rel g_clientW]
+    sub edx, 98
+    mov r8d, [rsp+0x2C]
+    add r8d, 18
+    mov r9d, 26
+    call text_line
+    SET_TEXT g_font_icon_16, g_clr_text2, FLAG_CENTER, 28
+    lea rcx, [rel s_ico_panel]
+    mov edx, [rel g_clientW]
+    sub edx, 66
+    mov r8d, [rsp+0x2C]
+    add r8d, 18
+    mov r9d, 26
+    call text_line
+    lea rcx, [rel s_ico_expand]
+    mov edx, [rel g_clientW]
+    sub edx, 34
+    mov r8d, [rsp+0x2C]
+    add r8d, 18
+    mov r9d, 26
+    call text_line
+    add rsp, 0x78
+    ret
+
+
+draw_sidebar:
+    cmp dword [rel g_sidebar_hidden], 0
+    jne .sidebar_hidden
+    sub rsp, 0x28
+    ; 标题
+    SET_TEXT g_font_11, g_clr_text3, FLAG_LEFT, 22
+    TXT s_sidebar_heading, 16, 44, 140
+    lea rcx, [rel s_ico_panel]
+    mov edx, 202
+    mov r8d, 44
+    mov r9d, 22
+    SET_TEXT g_font_icon_14, g_clr_text3, FLAG_CENTER, 22
+    call text_line
+
+    ; 导航项
+    lea rcx, [rel s_ico_library]
+    lea rdx, [rel s_nav_all]
+    mov r8d, 73
+    mov r9d, 0
+    call draw_nav_item
+    lea rcx, [rel s_ico_add]
+    lea rdx, [rel s_nav_recent]
+    mov r8d, 106
+    mov r9d, 1
+    call draw_nav_item
+    lea rcx, [rel s_ico_heart]
+    lea rdx, [rel s_nav_fav]
+    mov r8d, 139
+    mov r9d, 2
+    call draw_nav_item
+    lea rcx, [rel s_ico_list]
+    lea rdx, [rel s_nav_queue]
+    mov r8d, 172
+    mov r9d, 3
+    call draw_nav_item
+    lea rcx, [rel s_ico_history]
+    lea rdx, [rel s_nav_history]
+    mov r8d, 205
+    mov r9d, 4
+    call draw_nav_item
+
+    ; 分隔线
+    SET_TEXT g_font_11, g_clr_text3, FLAG_LEFT, 22
+    mov r10d, [rel g_clr_divider]
+    mov rcx, 14
+    mov rdx, 243
+    mov r8d, 196
+    mov r9d, 1
+    call fill_rect
+
+    ; 歌单标题
+    SET_TEXT g_font_11, g_clr_text3, FLAG_LEFT, 22
+    TXT s_playlists_heading, 16, 253, 120
+    SET_TEXT g_font_icon_14, g_clr_text3, FLAG_CENTER, 22
+    lea rcx, [rel s_ico_add]
+    mov edx, 204
+    mov r8d, 253
+    mov r9d, 22
+    call text_line
+
+    ; 歌单：仅显示用户自定义歌单（类似快速访问）
+    ; 新建歌单
+    SET_TEXT g_font_icon_16, g_clr_text3, FLAG_CENTER, 22
+    lea rcx, [rel s_ico_add]
+    mov edx, 18
+    mov r8d, 282
+    mov r9d, 20
+    call text_line
+    SET_TEXT g_font_13, g_clr_text2, FLAG_LEFT, 22
+    TXT s_new_playlist, 42, 282, 130
+    ; 用户歌单
+    mov dword [rsp+0x20], 0
+.user_playlist_loop:
+    mov eax, [rsp+0x20]
+    cmp eax, [rel g_user_playlist_count]
+    jge .user_playlist_done
+    mov edx, eax
+    shl edx, 7
+    lea r10, [rel g_user_playlist_names]
+    add r10, rdx
+    mov rdx, r10
+    mov ecx, eax
+    shl ecx, 2
+    lea r10, [rel user_playlist_colors]
+    add r10, rcx
+    mov ecx, [r10]
+    mov r8d, eax
+    imul r8d, r8d, 31
+    add r8d, 313
+    mov r9d, eax
+    add r9d, VIEW_USER_BASE
+    call draw_playlist_item
+    inc dword [rsp+0x20]
+    jmp .user_playlist_loop
+.user_playlist_done:
+
+    ; 底部设置
+    mov eax, [rel g_sidebarBottom]
+    sub eax, 41
+    mov [rsp+0x20], eax
+    cmp dword [rel g_view], VIEW_SETTINGS
+    jne .settings_inactive
+    mov rcx, 8
+    mov rdx, [rsp+0x20]
+    mov r8d, 224
+    mov r9d, 29
+    mov r10d, 5
+    mov r11d, [rel g_clr_accent_soft]
+    call round_fill
+    mov rcx, 8
+    mov rdx, [rsp+0x20]
+    add rdx, 4
+    mov r8d, 2
+    mov r9d, 17
+    mov r10d, [rel g_clr_accent]
+    call fill_rect
+    SET_TEXT g_font_icon_16, g_clr_accent, FLAG_CENTER, 22
+    jmp .settings_icon_draw
+.settings_inactive:
+    SET_TEXT g_font_icon_16, g_clr_text3, FLAG_CENTER, 22
+.settings_icon_draw:
+    lea rcx, [rel s_ico_settings]
+    mov edx, 18
+    mov r8d, [rsp+0x20]
+    add r8d, 2
+    mov r9d, 20
+    call text_line
+    cmp dword [rel g_view], VIEW_SETTINGS
+    jne .settings_label_inactive
+    SET_TEXT g_font_med_13, g_clr_accent, FLAG_LEFT, 22
+    jmp .settings_label_draw
+.settings_label_inactive:
+    SET_TEXT g_font_13, g_clr_text2, FLAG_LEFT, 22
+.settings_label_draw:
+    lea rcx, [rel s_settings]
+    mov edx, 42
+    mov r8d, [rsp+0x20]
+    add r8d, 2
+    mov r9d, 130
+    call text_line
+    add rsp, 0x28
+    ret
+.sidebar_hidden:
+    ret
+
+
+; 抗锯齿实心圆/椭圆；参数与 round_fill 一致（r10d=radius 忽略，r11d=COLORREF）
+fill_circle_aa:
+    sub rsp, 0x88
+    mov [rsp+0x30], ecx
+    mov [rsp+0x34], edx
+    mov [rsp+0x38], r8d
+    mov [rsp+0x3C], r9d
+    mov [rsp+0x40], r11d
+    cmp dword [rel g_gdiplus_ok], 0
+    je .fallback
+    mov ecx, [rsp+0x30]
+    call dpi_scale_value
+    mov [rsp+0x30], eax
+    mov ecx, [rsp+0x34]
+    call dpi_scale_value
+    mov [rsp+0x34], eax
+    mov ecx, [rsp+0x38]
+    call dpi_scale_value
+    mov [rsp+0x38], eax
+    mov ecx, [rsp+0x3C]
+    call dpi_scale_value
+    mov [rsp+0x3C], eax
+    mov rcx, [rel g_draw_dc]
+    call dpi_mapping_reset
+    mov rcx, [rel g_draw_dc]
+    lea rdx, [rsp+0x48]
+    call [__imp_GdipCreateFromHDC]
+    test eax, eax
+    jnz .fail_mapping
+    mov rcx, [rsp+0x48]
+    mov edx, 4
+    call [__imp_GdipSetSmoothingMode]
+    mov rcx, [rsp+0x48]
+    mov edx, 2
+    call [__imp_GdipSetPixelOffsetMode]
+    mov ecx, [rsp+0x40]
+    mov eax, ecx
+    and eax, 0xFF
+    shl eax, 16
+    mov edx, ecx
+    and edx, 0xFF00
+    or eax, edx
+    mov edx, ecx
+    shr edx, 16
+    and edx, 0xFF
+    or eax, edx
+    or eax, 0xFF000000
+    mov ecx, eax
+    lea rdx, [rsp+0x50]
+    mov qword [rsp+0x50], 0
+    call [__imp_GdipCreateSolidFill]
+    test eax, eax
+    jnz .fail_graphics
+    mov rcx, [rsp+0x48]
+    mov rdx, [rsp+0x50]
+    mov r8d, [rsp+0x30]
+    mov r9d, [rsp+0x34]
+    mov eax, [rsp+0x38]
+    mov [rsp+0x20], rax
+    mov eax, [rsp+0x3C]
+    mov [rsp+0x28], rax
+    call [__imp_GdipFillEllipseI]
+    mov rcx, [rsp+0x50]
+    test rcx, rcx
+    jz .fail_graphics
+    call [__imp_GdipDeleteBrush]
+.fail_graphics:
+    mov rcx, [rsp+0x48]
+    call [__imp_GdipDeleteGraphics]
+.fail_mapping:
+    mov rcx, [rel g_draw_dc]
+    call dpi_mapping_apply
+    add rsp, 0x88
+    ret
+.fallback:
+    mov ecx, [rsp+0x30]
+    mov edx, [rsp+0x34]
+    mov r8d, [rsp+0x38]
+    mov r9d, [rsp+0x3C]
+    mov r10d, 16
+    mov r11d, [rsp+0x40]
+    call round_fill
+    add rsp, 0x88
+    ret
+
+round_fill:
+    ; rcx=x, edx=y, r8d=w, r9d=h, r10d=radius, r11d=color
+    sub rsp, 0x78
+    mov [rsp+0x58], ecx
+    mov [rsp+0x5C], edx
+    add ecx, r8d
+    mov [rsp+0x60], ecx
+    add edx, r9d
+    mov [rsp+0x64], edx
+    mov [rsp+0x68], r10d
+    mov [rsp+0x6C], r11d
+    mov rax, [rel g_draw_dc]
+    mov [rsp+0x38], rax
+    mov ecx, [rsp+0x6C]
+    call get_solid_brush
+    mov [rsp+0x40], rax
+    mov rcx, [rsp+0x38]
+    cmp rax, [rel g_sel_brush]
+    je .brush_ok
+    mov rdx, rax
+    call [__imp_SelectObject]
+    mov rax, [rsp+0x40]
+    mov [rel g_sel_brush], rax
+.brush_ok:
+    mov rax, [rel g_stock_null_pen]
+    test rax, rax
+    jnz .pen_ready
+    mov ecx, 8
+    call [__imp_GetStockObject]
+    mov [rel g_stock_null_pen], rax
+.pen_ready:
+    mov [rsp+0x48], rax
+    mov rcx, [rsp+0x38]
+    cmp rax, [rel g_sel_pen]
+    je .pen_ok
+    mov rdx, rax
+    call [__imp_SelectObject]
+    mov rax, [rsp+0x48]
+    mov [rel g_sel_pen], rax
+.pen_ok:
+    mov eax, [rsp+0x64]
+    mov [rsp+0x20], eax
+    mov eax, [rsp+0x68]
+    mov [rsp+0x28], eax
+    mov [rsp+0x30], eax
+    mov rcx, [rsp+0x38]
+    mov edx, [rsp+0x58]
+    mov r8d, [rsp+0x5C]
+    mov r9d, [rsp+0x60]
+    call [__imp_RoundRect]
+    add rsp, 0x78
+    ret
+
+
+; ============================================================
+; 数据
+; ============================================================
+section .data
+%include "data.inc"
+
+index_labels:
+    dq s_idx_1, s_idx_2, s_idx_3, s_idx_4, s_idx_5, s_idx_6, s_idx_7, s_idx_8
+    dq s_idx_9, s_idx_10, s_idx_11, s_idx_12, s_idx_13, s_idx_14, s_idx_15, s_idx_16
+    dq s_idx_17, s_idx_18, s_idx_19, s_idx_20, s_idx_21, s_idx_22, s_idx_23, s_idx_24
+    dq s_idx_25, s_idx_26, s_idx_27, s_idx_28, s_idx_29, s_idx_30, s_idx_31, s_idx_32
+    dq s_idx_33, s_idx_34, s_idx_35, s_idx_36, s_idx_37, s_idx_38, s_idx_39, s_idx_40
+    dq s_idx_41, s_idx_42, s_idx_43, s_idx_44, s_idx_45, s_idx_46, s_idx_47, s_idx_48
+    dq s_idx_49, s_idx_50, s_idx_51, s_idx_52, s_idx_53, s_idx_54, s_idx_55, s_idx_56
+    dq s_idx_57, s_idx_58, s_idx_59, s_idx_60, s_idx_61, s_idx_62, s_idx_63, s_idx_64
+
+font_slots:
+    dq g_font_11, g_font_12, g_font_13, g_font_14, g_font_16, g_font_20
+    dq g_font_med_13, g_font_med_14, g_font_med_16
+    dq g_font_bold_13, g_font_bold_16, g_font_bold_20
+    dq g_font_icon_14, g_font_icon_16, g_font_icon_18, g_font_icon_20
+    dq 0
+
+%include "extras.inc"
+%include "audiofade.inc"
+%include "smtc.inc"
+%include "dpi.inc"
+%include "effects.inc"
+%include "library.inc"
+%include "playlists.inc"
+%include "features.inc"
+%include "batch.inc"
+%include "settings.inc"
+%include "historyfile.inc"
+%include "debug.inc"
+%include "folder.inc"
+%include "search.inc"
+%include "tags.inc"
+%include "metadata.inc"
+%include "lyrics.inc"
+%if ENABLE_DESKTOP_LYRICS
+%include "desktollyrics.inc"
+%endif
+%include "cover.inc"
+%include "dialogs.inc"
+%include "tray.inc"

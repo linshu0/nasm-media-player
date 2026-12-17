@@ -1,0 +1,153 @@
+# NASM Media Player
+
+一个用 **纯 NASM x64 汇编** 实现的 Windows 原生界面本地音乐播放器（实验性 / WIP 项目）。
+
+> **AI 项目声明**：本项目全部代码由 AI 模型 **DeepSeekv4.1flash-1214** 在“**许愿式开发**”（wish-driven development，即由作者提出目标、约束与验收标准，AI 持续生成、调试与修正）方式下完成。详见 [AI_DISCLOSURE.md](AI_DISCLOSURE.md)。
+
+> 当前公开快照基于内部 **版本 2.2**；状态为**实验性作品/技术展示**，不是成熟商业播放器。请先阅读[已知问题](docs/KNOWN_ISSUES.md)与[限制](#已知限制)。
+
+---
+
+## 项目亮点
+
+- **纯汇编实现**：应用代码为 NASM x64 汇编，不依赖 .NET、WinUI 或 C/C++ 运行库；链接系统 DLL 与 GDI/GDI+。
+- **体积小、开销低**：当前构建的 `MediaPlayer.exe` 约 154.5 KB；隔离实测私有内存约 6.7 MiB，播放 CPU 约 0.5%–1% 单核，暂停约 0%（随系统与曲目变化）。
+- **自绘桌面界面**：无边框自定义标题栏、跟随系统/浅色/深色主题、界面字体切换、字号 90%–120%、列表密度三档、96/144 DPI 适配、右侧歌词/队列/信息面板。
+- **本地播放能力**：BASS 音频引擎；BASS_FX 音高保持变速（0.5x–2.0x，失败回退 `BASS_ATTRIB_FREQ`）；三段均衡器（4 个内置预设 + 自定义）；A-B 循环、淡入淡出、循环三态、静音/音量滑条、进度条点击与拖动。
+- **标签与封面**：ID3v1 / ID3v2.2–2.4（含扩展头、非同步、v2.4 数据长度指示符）、FLAC/OGG 注释、MP4/M4A、APE、RIFF INFO；自定义封面；内嵌封面支持 ID3v2 `PIC`/`APIC`、FLAC 多图 `PICTURE`、MP4 `coverart`、OGG Vorbis `METADATA_BLOCK_PICTURE`（base64 解码 + 正面封面优先）。
+- **资料库与交互**：侧栏（全部音乐/最近添加/收藏/播放队列/历史/用户歌单）；搜索与搜索历史；中文 IME 组合文本；歌单（新建/重命名/删除/封面/曲目移动）；队列去重与持久化；批量多选（全选/取消、加入歌单/队列、收藏切换、歌单/队列批量移除、Esc 退出、A 键全选）；空库导入引导与“演示”标识；设置页搜索过滤。
+- **系统集成**：系统托盘、全局媒体键与 `WM_APPCOMMAND`、SMTC 系统媒体会话、命令行/拖放导入、按数据目录单实例。
+- **持久化**：所有 `.dat` 文件使用 `write_file_atomic`（临时文件 + `FlushFileBuffers` + `MoveFileExW` 原子替换）；`settings.dat` v8、`playlists.dat` v2、`lyrics.dat` v2、`queue.dat` v2 等带版本兼容。
+
+## 截图
+
+仓库暂未包含界面截图（源码快照，无二进制素材）；运行方式见下方“构建”和“运行”。
+
+---
+
+## 环境要求
+
+- **系统**：Windows 10/11 x64（应用为 Win32 x64 GUI 程序）。
+- **构建工具**：
+  - NASM 3.02（`nasm.exe`）；
+  - LLVM 23.1.7（`lld-link.exe`、`llvm-rc.exe`、`llvm-dlltool.exe`、`llvm-readobj.exe`）；
+  - PowerShell 7（`pwsh.exe`，7.6 及以上；**不使用 Windows PowerShell 5.1**）；
+  - Python 3（仅在重新生成 `src\data.inc` 时需要，运行 `tools\gen_data.py`）。
+- **运行时依赖（不随本仓库分发）**：
+  - **BASS 音频库及插件**：`bass.dll`、`bassflac.dll`、`bass_aac.dll`、`bass_fx.dll`。请从 Un4seen Developments 及其插件作者处获取并遵守其许可（商用需单独授权）；
+  - **字体（可选）**：默认界面字体为 HarmonyOS Sans SC（`Regular` / `Medium` / `Bold` 三个 TTF），本仓库不包含字体文件；不放字体时程序回退到系统字体；
+  - 其余依赖为 Windows 自带系统 DLL（`gdiplus.dll`、`dwmapi.dll`、`shlwapi.dll` 等）。
+
+详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+---
+
+## 构建
+
+在仓库根目录（`build.ps1` 所在目录）执行：
+
+```pwsh
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+脚本会按顺序：生成系统 DLL 导入库（`build\imports\`，已存在则跳过）→ NASM 汇编 `src\mediaplayer.asm` → `llvm-rc` 编译 `res\app.rc` → `lld-link` 链接 `dist\MediaPlayer.exe`，并输出 `build\MediaPlayer.pdb`、`.map`、`mediaplayer.lst`。
+
+如果工具不在常见位置或 PATH 中，可用环境变量指定：
+
+```pwsh
+$env:LLVM_BIN = 'C:\LLVM\bin'          # 包含 lld-link.exe / llvm-rc.exe / llvm-dlltool.exe / llvm-readobj.exe
+$env:NASM     = 'C:\NASM\nasm.exe'
+$env:BASS_DIR = 'C:\BASS\x64'          # 可选：构建时把 bass*.dll 复制到 dist\
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+- 可选的界面字体放到 `assets\fonts\*.ttf`，构建时会复制到 `dist\assets\fonts\`；不提供也能启动（回退系统字体）。
+- 重新生成界面字符串/种子数据（`src\data.inc`）：
+
+```pwsh
+python tools\gen_data.py
+# 或（需要 PATH 中有 python，或设置 $env:PYTHON）
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -GenerateData
+```
+
+> `tools\gen_imports.ps1` 从 `%SystemRoot%\System32` 的系统 DLL 导出表生成 x64 导入库，需要 LLVM 的 `llvm-readobj` 与 `llvm-dlltool`。
+
+---
+
+## 运行
+
+1. 把获取到的 `bass.dll`、`bassflac.dll`、`bass_aac.dll`、`bass_fx.dll` 放到 `dist\`（或构建时设置 `BASS_DIR`）；
+2. 可选：把字体 TTF 放到 `dist\assets\fonts\`；
+3. 双击 `dist\MediaPlayer.exe`，或通过命令行传入文件/文件夹：
+
+```pwsh
+.\dist\MediaPlayer.exe "C:\Music\demo.wav"
+.\dist\MediaPlayer.exe "C:\Music"                  # 递归导入文件夹
+.\dist\MediaPlayer.exe "a.mp3" "b.flac"            # 多文件导入
+```
+
+首次运行会在 `dist\` 生成 `settings.dat`、`library.dat`、`queue.dat`、`history.dat` 等用户数据文件。
+
+---
+
+## 目录结构
+
+```text
+.
+├─ build.ps1                 一键构建（NASM + LLVM）
+├─ src\                      全部 NASM 源码（mediaplayer.asm + 20 余个 .inc）
+├─ res\                      资源脚本与图标
+├─ assets\app.ico            应用图标源文件（字体不随仓库分发）
+├─ tools\
+│  ├─ gen_data.py, seed.json 生成 src\data.inc
+│  ├─ gen_imports.ps1        生成 build\imports\*.lib
+│  ├─ ui_probe.py            UI 自动化/状态探针
+│  ├─ install.ps1, uninstall.ps1, build_installer.ps1  用户级安装/卸载/单文件安装器脚本（PowerShell 7）
+│  ├─ crash_lookup.ps1, lldb_run.ps1   WER 崩溃偏移反查与 LLDB 调试辅助
+│  └─ fixtures\              无版权合成 OGG/M4A 测试夹具
+├─ docs\
+│  ├─ ARCHITECTURE.md        架构、模块、数据格式
+│  ├─ DEVELOPMENT.md         开发、构建、调试与测试说明
+│  ├─ KNOWN_ISSUES.md        已知问题、代码评审发现与限制
+│  └─ ROADMAP.md             后续计划
+├─ AI_DISCLOSURE.md          AI 项目声明
+├─ THIRD_PARTY_NOTICES.md    第三方依赖与许可说明
+└─ LICENSE                   MIT
+```
+
+> 本仓库**不包含**：BASS DLL、字体、`dist\` 构建产物、用户 `.dat` 数据、`backup\` 快照、内部自动化测试脚本（其依赖私有音频库与本地状态导出）以及内部工作文档。测试与验证口径见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+
+---
+
+## 验证状态（如实说明）
+
+- **版本 2.1 历史全量结果**：13 组自动化回归 **248/248** 通过；7 维度压力测试 **117/117** 通过（墙钟约 16.1 秒）。这些是内部套件结果，测试套件与原始 `summary.json` 不随公开仓库发布。
+- **版本 2.2 当前状态**：套件已扩展到 14 组、预计约 301 项断言，但**未在版本 2.2 上完整重跑**；本轮只做了定向验证：OGG 多场景封面、真实 M4A PNG/JPEG/无封面、FLAC/ID3v2.4 回归、设置搜索过滤、批量多选补充、空库导入按钮等。
+- 完整验证记录与未覆盖路径见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+
+## 已知限制
+
+- 仅 Windows 10/11 x64；无跨平台计划。
+- 固定容量：12 首内置演示占位 + 最多 32 首导入曲目（共 44）、最多 4 个用户歌单（每单 64 首）、歌词 64 行、搜索历史 8 条。
+- 无视频、流媒体、在线音乐、云同步、M3U/CUE 播放列表、输出设备切换、睡眠定时、自定义速度输入。
+- Opus 播放需要额外 `bassopus.dll`，当前未随包提供；WMA/APE/DSD 等同样取决于 BASS 插件。
+- UI 单线程：大文件夹导入或大封面解码可能短时阻塞；封面目前为全尺寸解码后缩放（有 16 MiB / 8192 边长 / 2400 万像素上限）。
+- `tools\fixtures\` 中的 OGG/M4A 样本为合成测试音频；真实曲库与测试音频未包含在仓库中。
+- **未做代码签名**；可执行文件未经过独立安全审计，请自行评估风险。
+
+**重要已知缺陷（下一轮优先修复）**：清空媒体库后 `metadata.dat`/`lyrics.dat` 未清理，重新导入可能导致旧歌词/信息/封面错配；超过 260 字符的封面/字体路径会被静默截断；歌单/历史索引下限校验不统一；批量移除歌单/队列逐条写盘。详见 [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)。
+
+---
+
+## English Summary
+
+**NASM Media Player** is an experimental, AI-generated local music player for Windows 10/11 x64 written in pure NASM x64 assembly (no .NET, WinUI, or C/C++ runtime). It features a custom-drawn Win32 UI, BASS audio playback, pitch-preserving speed control, a 3-band EQ, lyrics, playlists, queues, search, batch selection, cover extraction (ID3v2 / FLAC / MP4 / OGG Vorbis), system tray, global media keys, SMTC integration, and atomic persistence.
+
+- **AI disclosure**: all code was produced by the AI model **DeepSeekv4.1flash-1214** through "wish-driven development" (the author states requirements, constraints, and acceptance criteria; the AI generates, debugs, and documents). See [AI_DISCLOSURE.md](AI_DISCLOSURE.md).
+- **Status**: source-only snapshot of internal version 2.2; experimental / work in progress. Historical version 2.1 passed 248/248 regression checks and 117/117 stress checks; version 2.2 has been partially re-verified only. See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md).
+- **Not included**: BASS/BASS_FX DLLs, third-party fonts, build outputs, user data, and internal test harness. Obtain BASS binaries from Un4seen Developments and comply with their licenses.
+- **Build**: `pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1` with NASM 3.02, LLVM 23.1.7 (`lld-link`, `llvm-rc`, `llvm-dlltool`, `llvm-readobj`), and PowerShell 7. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+
+## 许可
+
+项目代码采用 **MIT License**（见 [LICENSE](LICENSE)）。BASS/BASS_FX、字体等第三方组件不在本仓库中，使用与分发须遵守各自许可，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
