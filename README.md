@@ -1,6 +1,6 @@
 # NASM Media Player
 
-一个用 **纯 NASM x64 汇编** 实现的 Windows 原生界面本地音乐播放器（实验性 / WIP 项目）。
+一个用 **纯 NASM x64 汇编** 实现的 Windows 原生界面本地音乐播放器（实验性 / WIP 项目）。适合技术学习与展示、小样本曲库体验；**不建议作为每天听歌的主力播放器**（32 首导入上限、单线程界面、若干数据一致性缺口）。详见[日常使用限制与已知问题](docs/DAILY_USAGE_LIMITATIONS.md)。
 
 > **AI 项目声明**：本项目全部代码由 AI 模型 **DeepSeekv4.1flash-1214** 在“**许愿式开发**”（wish-driven development，即由作者提出目标、约束与验收标准，AI 持续生成、调试与修正）方式下完成。详见 [AI_DISCLOSURE.md](AI_DISCLOSURE.md)。
 
@@ -143,7 +143,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -GenerateData
 - `tools\fixtures\` 中的 OGG/M4A 样本为合成测试音频；真实曲库与测试音频未包含在仓库中。
 - **未做代码签名**；可执行文件未经过独立安全审计，请自行评估风险。
 
-**重要已知缺陷（下一轮优先修复）**：清空媒体库后 `metadata.dat`/`lyrics.dat` 未清理，重新导入可能导致旧歌词/信息/封面错配；超过 260 字符的封面/字体路径会被静默截断；歌单/历史索引下限校验不统一；批量移除歌单/队列逐条写盘。详见 [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)。
+**重要已知缺陷（下一轮优先修复）**：清空媒体库后 `metadata.dat`/`lyrics.dat` 未清理，重新导入可能导致旧歌词/信息/封面错配；超过 260 字符的封面/字体路径会被静默截断；歌单/历史索引下限校验不统一；批量移除歌单/队列逐条写盘。开发者视角的逐条定位见 [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)；面向使用者的完整影响、规避方法与是否适合日常使用的判断见 **[docs/DAILY_USAGE_LIMITATIONS.md](docs/DAILY_USAGE_LIMITATIONS.md)**。
 
 ---
 
