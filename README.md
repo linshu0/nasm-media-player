@@ -1,4 +1,4 @@
-# NASM Media Player
+# 汇编音乐播放器（NASM Media Player）
 
 一个用 **纯 NASM x64 汇编** 实现的 Windows 原生界面本地音乐播放器（实验性 / WIP 项目）。适合技术学习与展示、小样本曲库体验；**不建议作为每天听歌的主力播放器**（32 首导入上限、单线程界面、若干数据一致性缺口）。详见[日常使用限制与已知问题](docs/DAILY_USAGE_LIMITATIONS.md)。
 
