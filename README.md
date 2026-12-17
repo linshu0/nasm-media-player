@@ -8,16 +8,30 @@
 
 ---
 
-## 项目亮点
+## 核心优势
 
-- **纯汇编实现**：应用代码为 NASM x64 汇编，不依赖 .NET、WinUI 或 C/C++ 运行库；链接系统 DLL 与 GDI/GDI+。
-- **体积小、开销低**：当前构建的 `MediaPlayer.exe` 约 154.5 KB；隔离实测私有内存约 6.7 MiB，播放 CPU 约 0.5%–1% 单核，暂停约 0%（随系统与曲目变化）。
+本项目的取舍很明确：**用尽可能少的体积与资源开销，换来一个功能完整、可长时间稳定运行的本地播放器**。以下为隔离环境实测（性能数据为版本 2.1 基线；体积为版本 2.2 构建实测值，随系统与曲目变化）。
+
+| 维度 | 表现 | 说明 |
+|---|---|---|
+| **极致体积** | 单 exe **158208 字节（约 154.5 KB）** | 不含 .NET / WinUI / C/C++ 运行库；便携包解压即用，无需安装框架 |
+| **极低内存** | 私有内存约 **6.7 MiB** | 播放状态实测，远低于同功能 Electron/WPF 类应用 |
+| **极低 CPU** | 播放约 **0.5%–1% 单核**，暂停约 **0%** | 事件驱动、局部重绘，无后台轮询 |
+| **启动迅速** | 窗口出现约 **25–36 ms** | 无大型运行时初始化开销 |
+| **句柄稳定** | GDI/USER 句柄在高频交互后**无增长** | 位图缓存 + 局部重绘，长时间运行不泄漏 |
+| **可靠持久化** | 全部 `.dat` 走 `write_file_atomic` | 临时文件 + `FlushFileBuffers` + `MoveFileExW` 原子替换，断电/中断不产生半截文件；`settings.dat` v8 / `playlists.dat` v2 / `lyrics.dat` v2 / `queue.dat` v2 带版本兼容 |
+| **健壮解析** | 多层边界校验 | ID3v2 声明长度 16 MiB 上限、封面 16 MiB / 8192 边长 / 2400 万像素限制、队列/歌单加载校验记录数与文件容量、按数据目录单实例避免并发写坏文件 |
+| **技术稀缺性** | 主体为**纯 NASM x64 汇编** | 从 Win32 窗口、自绘 UI 到音频/标签/持久化全部手写，无高级语言运行时，同类完整实现非常少见 |
+
+> 量化数据来自版本 2.1 的历史全量测试与压力测试（248/248、117/117，含 25 轮混合操作与连续重启）；版本 2.2 的验证状态见下方“验证状态（如实说明）”。
+
+## 功能特性
+
 - **自绘桌面界面**：无边框自定义标题栏、跟随系统/浅色/深色主题、界面字体切换、字号 90%–120%、列表密度三档、96/144 DPI 适配、右侧歌词/队列/信息面板。
 - **本地播放能力**：BASS 音频引擎；BASS_FX 音高保持变速（0.5x–2.0x，失败回退 `BASS_ATTRIB_FREQ`）；三段均衡器（4 个内置预设 + 自定义）；A-B 循环、淡入淡出、循环三态、静音/音量滑条、进度条点击与拖动。
 - **标签与封面**：ID3v1 / ID3v2.2–2.4（含扩展头、非同步、v2.4 数据长度指示符）、FLAC/OGG 注释、MP4/M4A、APE、RIFF INFO；自定义封面；内嵌封面支持 ID3v2 `PIC`/`APIC`、FLAC 多图 `PICTURE`、MP4 `coverart`、OGG Vorbis `METADATA_BLOCK_PICTURE`（base64 解码 + 正面封面优先）。
 - **资料库与交互**：侧栏（全部音乐/最近添加/收藏/播放队列/历史/用户歌单）；搜索与搜索历史；中文 IME 组合文本；歌单（新建/重命名/删除/封面/曲目移动）；队列去重与持久化；批量多选（全选/取消、加入歌单/队列、收藏切换、歌单/队列批量移除、Esc 退出、A 键全选）；空库导入引导与“演示”标识；设置页搜索过滤。
 - **系统集成**：系统托盘、全局媒体键与 `WM_APPCOMMAND`、SMTC 系统媒体会话、命令行/拖放导入、按数据目录单实例。
-- **持久化**：所有 `.dat` 文件使用 `write_file_atomic`（临时文件 + `FlushFileBuffers` + `MoveFileExW` 原子替换）；`settings.dat` v8、`playlists.dat` v2、`lyrics.dat` v2、`queue.dat` v2 等带版本兼容。
 
 ## 截图
 
@@ -147,10 +161,23 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -GenerateData
 
 ---
 
+## 后续开发计划
+
+项目的长期目标是把上面的限制逐项消除，从“技术展示”推进到“日常可用”。按优先级分三步：
+
+1. **数据正确性（P0）**：修复清空媒体库后歌词/信息/封面残留、演示曲目占用历史与歌单等数据一致性问题。
+2. **容量与体验（P1）**：提升导入曲目/歌单/歌词上限，处理长路径静默截断，补齐键盘导航、搜索增强与导入/播放结果反馈。
+3. **发布工程化（P2）**：统一 PowerShell 7 脚本、构建去硬编码、安装器安装/卸载回归，并在完成后重跑完整回归与压力测试。
+
+更细的任务拆解与验收标准见 [docs/ROADMAP.md](docs/ROADMAP.md) 与 [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)。当前版本尚未完成这些改动。
+
+---
+
 ## English Summary
 
 **NASM Media Player** is an experimental, AI-generated local music player for Windows 10/11 x64 written in pure NASM x64 assembly (no .NET, WinUI, or C/C++ runtime). It features a custom-drawn Win32 UI, BASS audio playback, pitch-preserving speed control, a 3-band EQ, lyrics, playlists, queues, search, batch selection, cover extraction (ID3v2 / FLAC / MP4 / OGG Vorbis), system tray, global media keys, SMTC integration, and atomic persistence.
 
+- **Key advantages**: a single 158208-byte (~154.5 KB) executable with no framework runtime; ~6.7 MiB private memory, ~0.5–1% CPU while playing and ~0% when paused, ~25–36 ms window creation, flat GDI/USER handle counts, atomic persistence, and defensive parser limits — measured in isolated tests.
 - **AI disclosure**: all code was produced by the AI model **DeepSeekv4.1flash-1214** through "wish-driven development" (the author states requirements, constraints, and acceptance criteria; the AI generates, debugs, and documents). See [AI_DISCLOSURE.md](AI_DISCLOSURE.md).
 - **Status**: source-only snapshot of internal version 2.2; experimental / work in progress. Historical version 2.1 passed 248/248 regression checks and 117/117 stress checks; version 2.2 has been partially re-verified only. See [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md).
 - **Not included**: BASS/BASS_FX DLLs, third-party fonts, build outputs, user data, and internal test harness. Obtain BASS binaries from Un4seen Developments and comply with their licenses.
