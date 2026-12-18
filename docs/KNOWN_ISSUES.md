@@ -35,16 +35,12 @@
 
 - **修复**：搜索过滤时 `draw_set_head_controls` 与 `settings_click` 使用同一 `g_set_search_head_mask`；不匹配的头部控件不绘制且点击热区被跳过（已用“循环”“字号”关键词实测）。
 
-### R8（代码已修，待实测）`WM_DPICHANGED` 只取低字 DPI
-
-- **修复**：解析 `wParam` 高/低字并分别校验（优先有效 X，其次有效 Y）；校验 `lParam` 建议矩形有效后再 `SetWindowPos`；`MP_DPI_OVERRIDE=144` 回归通过。真实 100%+150% 双屏跨屏仍未实测。
-
-### R8（待实测）`WM_DPICHANGED` 只取低字 DPI，真实多屏未验证
+### R8（代码已修，真实双屏待实测）`WM_DPICHANGED` 只取低字 DPI
 
 - **位置**：`src\mediaplayer.asm` / `src\dpi.inc`。
-- **现象**：`WM_DPICHANGED` 只使用 `wParam` 低字（`and eax, 0xFFFF`）作为新 DPI，未校验高字；`MP_DPI_OVERRIDE` 非零时跳过 DPI 更新与窗口矩形调整。历史测试仅覆盖 `MP_DPI_OVERRIDE=144` 的离线高 DPI，没有真实双屏验证。
-- **影响**：混合 DPI 多显示器跨屏移动时，若高/低字不同，布局与鼠标命中可能按错误 DPI 缩放。
-- **建议**：在 100%+150% 双屏环境实测；若高低字不一致，按正确 DPI 重新布局，并按 `lParam` RECT 设置窗口位置。
+- **历史现象**：旧代码只用 `wParam` 低字（`and eax, 0xFFFF`）作为新 DPI，未校验高字；`MP_DPI_OVERRIDE` 非零时跳过 DPI 更新与窗口矩形调整。历史测试仅覆盖 `MP_DPI_OVERRIDE=144` 离线高 DPI。
+- **版本 2.3 修复**：解析 `wParam` 高/低字并分别校验（优先有效 X，其次有效 Y）；校验 `lParam` 建议矩形有效后再 `SetWindowPos`；`MP_DPI_OVERRIDE=144` 回归通过。
+- **仍待实测**：真实 100%+150% 双屏跨屏移动、最大化/还原、从高 DPI 屏移回低 DPI 屏。若高低字不一致或布局异常，按正确 DPI 重新布局并按 `lParam` RECT 设置窗口位置。
 
 > 注：内部评审中的 R7（安装脚本硬编码 PowerShell 5.1）与 R9（构建脚本硬编码本机路径）已在本公开快照中处理：`tools\install.ps1`、`build_installer.ps1` 改用 PowerShell 7；`build.ps1`、`gen_imports.ps1`、`crash_lookup.ps1`、`lldb_run.ps1` 改为环境变量/PATH 探测。内部测试脚本未包含（见 `DEVELOPMENT.md`）。
 >
