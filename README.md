@@ -6,7 +6,7 @@
 
 > **关于“纯汇编”**：播放器主体（约 2.2 万行 `.asm`/`.inc`）是 100% NASM x64 汇编，成品 exe 不含任何 Python/PowerShell 代码。仓库语言统计里出现的少量 Python / PowerShell 只是构建、打包、数据生成与测试用的辅助脚本，不参与程序运行，用户下载后也用不到。
 
-> **AI 项目声明**：本项目全部代码由 AI 模型 **DeepSeekv4.1flash-1214** 在“**许愿式开发**”（wish-driven development，即由作者提出目标、约束与验收标准，AI 持续生成、调试与修正）方式下完成。详见 [AI_DISCLOSURE.md](AI_DISCLOSURE.md)。
+> **AI 项目声明**：本项目全部代码由 AI 模型 **DeepSeekv4.1flash-1214**完成。详见 [AI_DISCLOSURE.md](AI_DISCLOSURE.md)。
 
 > 当前公开快照基于内部 **版本 2.3**（删除内置演示曲目，导入容量 256 首、用户歌单 8 个，数据格式升级并带旧数据迁移）；状态为**实验性作品/技术展示**，不是成熟商业播放器。请先阅读[已知问题](docs/KNOWN_ISSUES.md)与[限制](#已知限制)。
 
