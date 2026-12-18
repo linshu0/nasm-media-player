@@ -8,17 +8,130 @@ g_dpi_override         resd 1
 g_client_phys_w        resd 1
 g_client_phys_h        resd 1
 g_dpi_env_buf          resb 32
+g_pGetDpiForSystem     resq 1
+g_pGetDpiForWindow     resq 1
+
+section .data
+s_dpi_user32_dll:      dw 'us','er','32','.d','ll',0
+s_dpi_shcore_dll:      dw 'sh','co','re','.d','ll',0
+s_dpi_proc_context:    db 'SetProcessDpiAwarenessContext',0
+s_dpi_proc_awareness:  db 'SetProcessDpiAwareness',0
+s_dpi_proc_legacy:     db 'SetProcessDPIAware',0
+s_dpi_proc_get_system: db 'GetDpiForSystem',0
+s_dpi_proc_get_window: db 'GetDpiForWindow',0
 
 section .text
 
+; 修复 10F：DPI 相关较新 API 改为运行时解析，旧 Windows 10 不再因 PE 静态导入缺失而无法装载
+; 顺序：SetProcessDpiAwarenessContext（1703+）→ SetProcessDpiAwareness（8.1+）→ SetProcessDPIAware（Vista+）
+dpi_enable_awareness:
+    sub rsp, 0x38
+    mov qword [rsp+0x20], 0
+    lea rcx, [rel s_dpi_user32_dll]
+    call [__imp_GetModuleHandleW]
+    test rax, rax
+    jnz .have_user32
+    lea rcx, [rel s_dpi_user32_dll]
+    call [__imp_LoadLibraryW]
+.have_user32:
+    mov [rsp+0x20], rax
+    test rax, rax
+    jz .try_shcore
+    mov rcx, rax
+    lea rdx, [rel s_dpi_proc_context]
+    call [__imp_GetProcAddress]
+    test rax, rax
+    jz .try_shcore
+    mov rcx, -4
+    call rax
+    test eax, eax
+    jnz .done
+.try_shcore:
+    lea rcx, [rel s_dpi_shcore_dll]
+    call [__imp_LoadLibraryW]
+    test rax, rax
+    jz .fallback_legacy
+    mov [rsp+0x28], rax
+    mov rcx, rax
+    lea rdx, [rel s_dpi_proc_awareness]
+    call [__imp_GetProcAddress]
+    test rax, rax
+    jz .shcore_no_proc
+    mov ecx, 2
+    call rax
+    mov rcx, [rsp+0x28]
+    call [__imp_FreeLibrary]
+    jmp .done
+.shcore_no_proc:
+    mov rcx, [rsp+0x28]
+    call [__imp_FreeLibrary]
+.fallback_legacy:
+    mov rax, [rsp+0x20]
+    test rax, rax
+    jz .done
+    mov rcx, rax
+    lea rdx, [rel s_dpi_proc_legacy]
+    call [__imp_GetProcAddress]
+    test rax, rax
+    jz .done
+    call rax
+.done:
+    add rsp, 0x38
+    ret
+
 ; 读取系统 DPI；可用 MP_DPI_OVERRIDE 强制指定，仅用于离线测试
 dpi_init:
-    sub rsp, 0x28
+    sub rsp, 0x38
+    mov qword [rel g_pGetDpiForSystem], 0
+    mov qword [rel g_pGetDpiForWindow], 0
     mov dword [rel g_dpi], 96
     mov dword [rel g_dpi_override], 0
-    call [__imp_GetDpiForSystem]
+    lea rcx, [rel s_dpi_user32_dll]
+    call [__imp_GetModuleHandleW]
+    test rax, rax
+    jnz .u32_ok
+    lea rcx, [rel s_dpi_user32_dll]
+    call [__imp_LoadLibraryW]
+.u32_ok:
+    mov [rsp+0x20], rax
+    test rax, rax
+    jz .resolve_done
+    mov rcx, rax
+    lea rdx, [rel s_dpi_proc_get_system]
+    call [__imp_GetProcAddress]
+    mov [rel g_pGetDpiForSystem], rax
+    mov rcx, [rsp+0x20]
+    lea rdx, [rel s_dpi_proc_get_window]
+    call [__imp_GetProcAddress]
+    mov [rel g_pGetDpiForWindow], rax
+.resolve_done:
+    mov rax, [rel g_pGetDpiForSystem]
+    test rax, rax
+    jz .fallback_dpi
+    call rax
     test eax, eax
     jz .check_env
+    cmp eax, 48
+    jb .check_env
+    cmp eax, 480
+    ja .check_env
+    mov [rel g_dpi], eax
+    jmp .check_env
+.fallback_dpi:
+    ; 旧系统回退：GetDC(NULL) + GetDeviceCaps(LOGPIXELSX)
+    xor ecx, ecx
+    call [__imp_GetDC]
+    test rax, rax
+    jz .check_env
+    mov [rsp+0x28], rax
+    mov rcx, rax
+    mov edx, 88
+    call [__imp_GetDeviceCaps]
+    mov [rsp+0x2C], eax
+    xor ecx, ecx
+    mov rdx, [rsp+0x28]
+    call [__imp_ReleaseDC]
+    mov eax, [rsp+0x2C]
     cmp eax, 48
     jb .check_env
     cmp eax, 480
@@ -52,7 +165,7 @@ dpi_init:
     mov [rel g_dpi], eax
     mov dword [rel g_dpi_override], 1
 .done:
-    add rsp, 0x28
+    add rsp, 0x38
     ret
 
 ; 窗口创建/移动后按实际窗口 DPI 校正（测试覆盖时不覆盖）
@@ -60,10 +173,13 @@ dpi_refresh_window:
     sub rsp, 0x28
     cmp dword [rel g_dpi_override], 0
     jne .done
+    mov rax, [rel g_pGetDpiForWindow]
+    test rax, rax
+    jz .done
     mov rcx, [rel g_hwnd]
     test rcx, rcx
     jz .done
-    call [__imp_GetDpiForWindow]
+    call rax
     test eax, eax
     jz .done
     cmp eax, 48

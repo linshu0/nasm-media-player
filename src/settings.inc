@@ -207,7 +207,7 @@ settings_save:
     sub rsp, 0x68
     lea rdx, [rel g_settings_buf]
     mov dword [rdx], 0x54544553
-    mov dword [rdx+4], 8
+    mov dword [rdx+4], 9
     mov eax, [rel g_settings_theme]
     mov [rdx+8], eax
     mov eax, [rel g_settings_hotkeys]
@@ -299,8 +299,8 @@ settings_load:
     mov dword [rel g_volume], 100
     mov dword [rel g_fade_enabled], 1
     mov dword [rel g_desktop_lyrics_enabled], 0
-    mov dword [rel g_settings_last_track], INITIAL_TRACK
-    mov dword [rel g_settings_last_pos], INITIAL_POS_TENTHS
+    mov dword [rel g_settings_last_track], 0
+    mov dword [rel g_settings_last_pos], 0
     mov dword [rel g_settings_win_valid], 0
     mov dword [rel g_settings_saved_dpi], 96
     mov dword [rel g_repeat_mode], 0
@@ -343,6 +343,8 @@ settings_load:
     lea r9, [rsp+0x48]
     mov qword [rsp+0x20], 0
     call [__imp_ReadFile]
+    test eax, eax
+    jz .read_fail
     mov rcx, [rsp+0x40]
     call [__imp_CloseHandle]
     cmp dword [rsp+0x48], 48
@@ -367,6 +369,8 @@ settings_load:
     cmp eax, 7
     je .version_ok
     cmp eax, 8
+    je .version_ok
+    cmp eax, 9
     jne .done
 .version_ok:
     cmp dword [rsp+0x4C], 8
@@ -433,6 +437,19 @@ settings_load:
     and eax, 1
     mov [rel g_settings_resume], eax
     mov eax, [rdx+52]
+    cmp dword [rsp+0x4C], 9
+    jae .last_track_ok
+    ; 旧版（<=8）曲目索引基于 12 首演示曲目：12..43 前移 12，其余置 0 并清进度
+    cmp eax, LEGACY_TRACKS
+    jb .last_track_reset
+    cmp eax, LEGACY_MAX_TRACKS
+    jae .last_track_reset
+    sub eax, LEGACY_TRACKS
+    jmp .last_track_ok
+.last_track_reset:
+    xor eax, eax
+    mov dword [rdx+56], 0
+.last_track_ok:
     mov [rel g_settings_last_track], eax
     mov eax, [rdx+56]
     mov [rel g_settings_last_pos], eax
@@ -592,6 +609,10 @@ settings_load:
 .done:
     add rsp, 0x68
     ret
+.read_fail:
+    mov rcx, [rsp+0x40]
+    call [__imp_CloseHandle]
+    jmp .done
 
 settings_capture_window:
     sub rsp, 0x48
@@ -1207,15 +1228,15 @@ draw_set_head_controls:
     mov [rel g_set_head_density_rect+8], eax
     add edx, SET_HEAD_SEG_H
     mov [rel g_set_head_density_rect+12], edx
+    ; 修复 F-08/R6：搜索过滤时头部控件与卡片一致，只绘制/响应匹配的控件
+    cmp dword [rel g_search_len], 0
+    je .draw_head_font
+    test dword [rel g_set_search_head_mask], 1
+    jz .draw_head_density
+.draw_head_font:
     SET_TEXT g_font_11, g_clr_text2, FLAG_LEFT, 26
     lea rcx, [rel s_set_font_size]
     mov edx, [rsp+0x2C]
-    mov r8d, [rsp+0x24]
-    mov r9d, 32
-    call text_line
-    SET_TEXT g_font_11, g_clr_text2, FLAG_LEFT, 26
-    lea rcx, [rel s_set_density]
-    mov edx, [rsp+0x30]
     mov r8d, [rsp+0x24]
     mov r9d, 32
     call text_line
@@ -1227,6 +1248,18 @@ draw_set_head_controls:
     mov r9d, 4
     mov r10d, [rsp+0x34]
     call draw_head_segments
+.draw_head_density:
+    cmp dword [rel g_search_len], 0
+    je .draw_head_density_do
+    test dword [rel g_set_search_head_mask], 2
+    jz .head_draw_done
+.draw_head_density_do:
+    SET_TEXT g_font_11, g_clr_text2, FLAG_LEFT, 26
+    lea rcx, [rel s_set_density]
+    mov edx, [rsp+0x30]
+    mov r8d, [rsp+0x24]
+    mov r9d, 32
+    call text_line
     mov eax, [rel g_settings_density]
     mov [rsp+0x38], eax
     mov ecx, [rsp+0x28]
@@ -1235,6 +1268,7 @@ draw_set_head_controls:
     mov r9d, 3
     mov r10d, [rsp+0x38]
     call draw_head_segments
+.head_draw_done:
     cmp dword [rel g_search_len], 0
     je .done
     test dword [rel g_set_search_head_mask], 1
@@ -2168,6 +2202,11 @@ settings_click:
     add rsp, 0x38
     ret
 .check_head_font:
+    cmp dword [rel g_search_len], 0
+    je .head_font_hit
+    test dword [rel g_set_search_head_mask], 1
+    jz .check_head_density
+.head_font_hit:
     mov ecx, [rsp+0x20]
     mov edx, [rsp+0x24]
     lea r8, [rel g_set_head_font_rect]
@@ -2185,6 +2224,11 @@ settings_click:
     add rsp, 0x38
     ret
 .check_head_density:
+    cmp dword [rel g_search_len], 0
+    je .head_density_hit
+    test dword [rel g_set_search_head_mask], 2
+    jz .check_theme
+.head_density_hit:
     mov ecx, [rsp+0x20]
     mov edx, [rsp+0x24]
     lea r8, [rel g_set_head_density_rect]

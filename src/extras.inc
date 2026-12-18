@@ -1,8 +1,11 @@
 ; ============================================================
 ; BASS 音频、文件对话框、动态媒体库、滚轮滚动
 ; ============================================================
-MAX_IMPORTS equ 32
-MAX_TRACKS  equ 44
+MAX_IMPORTS equ 256
+MAX_TRACKS  equ 256
+; 旧版（v2.2 及之前）含 12 首内置演示曲目，索引从 12 开始、总槽位 44；仅用于旧数据迁移
+LEGACY_TRACKS equ 12
+LEGACY_MAX_TRACKS equ 44
 BASS_UNICODE       equ 0x80000000
 BASS_STREAM_DECODE equ 0x200000
 BASS_FX_FREESOURCE equ 0x10000
@@ -30,6 +33,8 @@ g_count_buf         resb 64
 g_nav_buf           resb 32
 g_bass_hmod         resq 1
 g_bass_ok           resd 1
+g_bass_fail_stage   resd 1
+g_bass_fail_api     resq 1
 g_bass_stream       resd 1
 g_stream_base_freq  resd 1
 g_stream_tempo      resd 1
@@ -120,14 +125,34 @@ bass_get_proc:
 
 bass_init:
     sub rsp, 0x48
+    ; 修复 F-18：阶段化初始化并记录失败阶段/缺失导出，失败时完整回滚
     mov dword [rel g_bass_ok], 0
+    mov qword [rel g_bass_hmod], 0
+    mov dword [rel g_bass_fail_stage], 0
+    mov qword [rel g_bass_fail_api], 0
+    mov qword [rel g_pBASS_FX_TempoCreate], 0
+    mov qword [rel g_pBASS_FX_GetVersion], 0
+    mov dword [rel g_eq_fx_handle], 0
     mov dword [rel g_fade_vol], 100
     mov dword [rel g_fade_target], 100
+    lea r8, [rel bass_api_table]
+    xor ecx, ecx
+.zero_loop:
+    cmp ecx, bass_api_count
+    jge .zero_done
+    mov eax, ecx
+    shl eax, 4
+    mov r9, [r8+rax+8]
+    mov qword [r9], 0
+    inc ecx
+    jmp .zero_loop
+.zero_done:
     lea rcx, [rel s_bass_dll]
     call [__imp_LoadLibraryW]
     test rax, rax
-    jz .done
+    jz .fail_load
     mov [rel g_bass_hmod], rax
+    mov dword [rel g_bass_fail_stage], 1
     mov dword [rsp+0x28], 0
 .resolve_loop:
     mov eax, [rsp+0x28]
@@ -140,7 +165,7 @@ bass_init:
     mov rcx, [rdx]
     call bass_get_proc
     test rax, rax
-    jz .done
+    jz .fail_api
     mov ecx, [rsp+0x28]
     shl ecx, 4
     lea rdx, [rel bass_api_table]
@@ -150,6 +175,7 @@ bass_init:
     inc dword [rsp+0x28]
     jmp .resolve_loop
 .resolved:
+    mov dword [rel g_bass_fail_stage], 2
     mov rcx, -1
     mov edx, 44100
     xor r8d, r8d
@@ -157,8 +183,9 @@ bass_init:
     mov qword [rsp+0x20], 0
     call [rel g_pBASS_Init]
     test eax, eax
-    jz .done
+    jz .fail_init
     mov dword [rel g_bass_ok], 1
+    mov dword [rel g_bass_fail_stage], 3
     lea rcx, [rel g_plugin_path]
     lea rdx, [rel g_path_buf]
     call path_copy
@@ -178,6 +205,44 @@ bass_init:
     mov edx, 0x80000000
     call [rel g_pBASS_PluginLoad]
     call effects_init
+    mov dword [rel g_bass_fail_stage], 4
+    jmp .done
+.fail_load:
+    mov dword [rel g_bass_fail_stage], 0x10
+    jmp .done
+.fail_api:
+    mov ecx, [rsp+0x28]
+    shl ecx, 4
+    lea rdx, [rel bass_api_table]
+    add rdx, rcx
+    mov rax, [rdx]
+    mov [rel g_bass_fail_api], rax
+    mov dword [rel g_bass_fail_stage], 0x11
+    jmp .fail_rollback
+.fail_init:
+    mov dword [rel g_bass_fail_stage], 0x20
+.fail_rollback:
+    mov dword [rel g_bass_ok], 0
+    lea r8, [rel bass_api_table]
+    xor ecx, ecx
+.clear_loop:
+    cmp ecx, bass_api_count
+    jge .clear_done
+    mov eax, ecx
+    shl eax, 4
+    mov r9, [r8+rax+8]
+    mov qword [r9], 0
+    inc ecx
+    jmp .clear_loop
+.clear_done:
+    mov qword [rel g_pBASS_FX_TempoCreate], 0
+    mov rcx, [rel g_bass_hmod]
+    test rcx, rcx
+    jz .clear_hmod
+    call [__imp_FreeLibrary]
+.clear_hmod:
+    mov qword [rel g_bass_hmod], 0
+    mov dword [rel g_eq_fx_handle], 0
 .done:
     add rsp, 0x48
     ret
@@ -186,9 +251,18 @@ bass_shutdown:
     sub rsp, 0x28
     call bass_release_stream
     cmp dword [rel g_bass_ok], 0
-    je .done
+    je .after_free
     call [rel g_pBASS_Free]
     mov dword [rel g_bass_ok], 0
+.after_free:
+    call effects_shutdown
+    mov rcx, [rel g_bass_hmod]
+    test rcx, rcx
+    jz .clear_mod
+    call [__imp_FreeLibrary]
+.clear_mod:
+    mov qword [rel g_bass_hmod], 0
+    mov dword [rel g_eq_fx_handle], 0
 .done:
     add rsp, 0x28
     ret
@@ -318,12 +392,8 @@ bass_start_current:
     add rsp, 0x38
     ret
 .fail:
-    ; 演示曲目（无文件路径）保留模拟播放；有文件但流打开失败则回滚播放状态
-    call current_track
-    cmp qword [rax+64], 0
-    je .fail_keep
+    ; 无内置演示曲目：流打开失败统一回滚播放状态
     mov dword [rel g_playing], 0
-.fail_keep:
     xor eax, eax
     add rsp, 0x38
     ret
@@ -490,6 +560,11 @@ pick_cover_for_track:
     call open_image_dialog
     test eax, eax
     jz .done
+    ; 修复 R2/F-07：封面路径持久化字段仅 260 字符，超限时明确拒绝
+    lea rcx, [rel g_open_path]
+    call [__imp_lstrlenW]
+    cmp eax, 259
+    jg .too_long
     mov ecx, [rsp+0x20]
     call metadata_record_for_index
     lea rcx, [rax+META_OFF_COVER]
@@ -499,6 +574,13 @@ pick_cover_for_track:
     call metadata_save
     call cover_dispose
     call invalidate_window
+    jmp .done
+.too_long:
+    xor ecx, ecx
+    lea rdx, [rel s_path_too_long]
+    lea r8, [rel s_app_name]
+    mov r9d, 0x30
+    call [__imp_MessageBoxW]
 .done:
     add rsp, 0x38
     ret
@@ -1146,9 +1228,13 @@ write_file_atomic:
     lea rcx, [rel g_atomic_path]
     mov rdx, [rsp+0x38]
     call path_copy
+    test eax, eax
+    jz .fail
     lea rcx, [rel g_atomic_path]
     lea rdx, [rel s_tmp_suffix]
     call path_append
+    test eax, eax
+    jz .fail
     lea rcx, [rel g_atomic_path]
     mov edx, 0x40000000
     xor r8d, r8d

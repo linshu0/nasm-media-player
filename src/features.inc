@@ -31,7 +31,7 @@ CMD_SORT_ALBUM   equ 0x1219
 CMD_SORT_DURATION equ 0x121A
 CMD_IMPORT_FOLDER equ 0x1241
 CMD_PLAYLIST_NEW_ADD equ 0x1220
-CMD_PLAYLIST_ADD_BASE equ 0x1230
+CMD_PLAYLIST_ADD_BASE equ 0x12B0
 CMD_TRACK_LYRICS equ 0x1221
 CMD_TRACK_META equ 0x1222
 CMD_TRACK_COVER equ 0x1223
@@ -76,14 +76,14 @@ CMD_FADE_TOGGLE equ 0x1263
 CMD_DESKTOP_LYRICS equ 0x1264
 CMD_SEARCH_HISTORY_BASE equ 0x1300
 CMD_SEARCH_HISTORY_CLEAR equ 0x130F
-CMD_BATCH_PLAYLIST_BASE equ 0x1270
-CMD_BATCH_PLAYLIST_NEW equ 0x1274
-CMD_BATCH_QUEUE equ 0x1275
-CMD_BATCH_FAV equ 0x1276
-CMD_BATCH_ALL equ 0x1277
-CMD_BATCH_DONE equ 0x1278
-CMD_BATCH_REMOVE_PLAYLIST equ 0x1279
-CMD_BATCH_REMOVE_QUEUE equ 0x127A
+CMD_BATCH_PLAYLIST_BASE equ 0x12C0
+CMD_BATCH_PLAYLIST_NEW equ 0x12C8
+CMD_BATCH_QUEUE equ 0x12C9
+CMD_BATCH_FAV equ 0x12CA
+CMD_BATCH_ALL equ 0x12CB
+CMD_BATCH_DONE equ 0x12CC
+CMD_BATCH_REMOVE_PLAYLIST equ 0x12CD
+CMD_BATCH_REMOVE_QUEUE equ 0x12CE
 CMD_HIDE_TO_TRAY equ 0x123B
 CMD_TOGGLE_CLOSE_TRAY equ 0x123C
 CMD_FONT_HARMONY equ 0x123D
@@ -98,11 +98,11 @@ g_view_order    resd MAX_TRACKS
 g_queue_count   resd 1
 g_queue_order   resd MAX_TRACKS
 g_queue_path    resb 1040
-g_queue_buf     resb 192
+g_queue_buf     resb 16 + MAX_TRACKS*4
 g_custom_order  resd MAX_TRACKS
 g_custom_count  resd 1
 g_custom_path   resb 1040
-g_custom_buf    resb 192
+g_custom_buf    resb 16 + MAX_TRACKS*4
 g_history_count resd 1
 g_history_order resd 64
 g_sort_mode     resd 1
@@ -133,6 +133,7 @@ sort_labels:
     dq s_sort_default, s_sort_title, s_sort_artist, s_sort_album, s_sort_duration, s_sort_format, s_sort_custom
 user_playlist_colors:
     dd 0x00F7590A, 0x00E84D6A, 0x009AA300, 0x00D1A626
+    dd 0x006BB3FF, 0x00B46BFF, 0x0024B6A6, 0x00C08A2E
 speed_values:
     dd 50, 75, 100, 125, 150, 200
 font_scales:
@@ -179,7 +180,7 @@ queue_save_file:
     sub rsp, 0x68
     lea rax, [rel g_queue_buf]
     mov dword [rax], 0x55455551
-    mov dword [rax+4], 2
+    mov dword [rax+4], 3
     mov ecx, [rel g_queue_count]
     mov [rax+8], ecx
     mov edx, [rel g_track_count]
@@ -231,10 +232,12 @@ queue_load_file:
     mov dword [rsp+0x48], 0
     mov rcx, rax
     lea rdx, [rel g_queue_buf]
-    mov r8d, 192
+    mov r8d, 16 + MAX_TRACKS*4
     lea r9, [rsp+0x48]
     mov qword [rsp+0x20], 0
     call [__imp_ReadFile]
+    test eax, eax
+    jz .read_fail
     mov rcx, [rsp+0x40]
     call [__imp_CloseHandle]
     cmp dword [rsp+0x48], 16
@@ -242,21 +245,28 @@ queue_load_file:
     lea rdx, [rel g_queue_buf]
     cmp dword [rdx], 0x55455551
     jne .fail
-    cmp dword [rdx+4], 2
+    mov eax, [rdx+4]
+    cmp eax, 3
+    je .ver_ok
+    cmp eax, 2
     jne .fail
+.ver_ok:
+    mov [rsp+0x38], eax
     mov eax, [rsp+0x48]
     sub eax, 16
     shr eax, 2
     mov [rsp+0x20], eax
     mov eax, [rdx+8]
-    cmp eax, [rsp+0x20]
-    jle .count_file_ok
-    mov eax, [rsp+0x20]
-.count_file_ok:
     cmp eax, MAX_TRACKS
     jle .count_ok
     mov eax, MAX_TRACKS
 .count_ok:
+    ; 修复 F-22：校验实际字节数覆盖 header + count×4，拒绝截断文件
+    mov ecx, eax
+    shl ecx, 2
+    add ecx, 16
+    cmp [rsp+0x48], ecx
+    jb .fail
     mov [rsp+0x24], eax
     mov dword [rsp+0x28], 0
     mov dword [rsp+0x30], 0
@@ -266,8 +276,13 @@ queue_load_file:
     jge .done_ok
     lea rdx, [rel g_queue_buf]
     mov ecx, [rdx+rax*4+16]
-    cmp ecx, TRACK_COUNT
+    ; v2 旧文件含 12 首演示曲目偏移：索引 >=12 的减 12，0..11 丢弃
+    cmp dword [rsp+0x38], 2
+    jne .mig_done
+    cmp ecx, LEGACY_TRACKS
     jb .next_saved
+    sub ecx, LEGACY_TRACKS
+.mig_done:
     cmp ecx, [rel g_track_count]
     jae .next_saved
     xor r8d, r8d
@@ -297,6 +312,10 @@ queue_load_file:
     xor eax, eax
     add rsp, 0x78
     ret
+.read_fail:
+    mov rcx, [rsp+0x40]
+    call [__imp_CloseHandle]
+    jmp .fail
 
 queue_sync:
     sub rsp, 0x28
@@ -321,7 +340,7 @@ custom_save_file:
     sub rsp, 0x68
     lea rax, [rel g_custom_buf]
     mov dword [rax], 0x5244524F
-    mov dword [rax+4], 1
+    mov dword [rax+4], 2
     mov ecx, [rel g_custom_count]
     mov [rax+8], ecx
     mov dword [rax+12], 0
@@ -367,10 +386,12 @@ custom_sync:
     mov dword [rsp+0x48], 0
     mov rcx, rax
     lea rdx, [rel g_custom_buf]
-    mov r8d, 192
+    mov r8d, 16 + MAX_TRACKS*4
     lea r9, [rsp+0x48]
     mov qword [rsp+0x20], 0
     call [__imp_ReadFile]
+    test eax, eax
+    jz .read_fail
     mov rcx, [rsp+0x40]
     call [__imp_CloseHandle]
     cmp dword [rsp+0x48], 16
@@ -378,21 +399,28 @@ custom_sync:
     lea rdx, [rel g_custom_buf]
     cmp dword [rdx], 0x5244524F
     jne .init_order
-    cmp dword [rdx+4], 1
+    mov eax, [rdx+4]
+    cmp eax, 2
+    je .ver_ok
+    cmp eax, 1
     jne .init_order
+.ver_ok:
+    mov [rsp+0x30], eax
     mov eax, [rsp+0x48]
     sub eax, 16
     shr eax, 2
     mov [rsp+0x20], eax
     mov eax, [rdx+8]
-    cmp eax, [rsp+0x20]
-    jle .count_ok
-    mov eax, [rsp+0x20]
-.count_ok:
     cmp eax, MAX_TRACKS
     jle .count_ok2
     mov eax, MAX_TRACKS
 .count_ok2:
+    ; 修复 F-22：校验实际字节数覆盖 header + count×4，拒绝截断文件
+    mov ecx, eax
+    shl ecx, 2
+    add ecx, 16
+    cmp [rsp+0x48], ecx
+    jb .init_order
     mov [rsp+0x24], eax
     mov dword [rsp+0x28], 0
     mov dword [rsp+0x2C], 0
@@ -402,6 +430,13 @@ custom_sync:
     jge .append_all
     lea rdx, [rel g_custom_buf]
     mov ecx, [rdx+rax*4+16]
+    ; v1 旧文件含 12 首演示曲目偏移
+    cmp dword [rsp+0x30], 1
+    jne .mig_done
+    cmp ecx, LEGACY_TRACKS
+    jb .next_saved
+    sub ecx, LEGACY_TRACKS
+.mig_done:
     cmp ecx, [rel g_track_count]
     jae .next_saved
     xor r8d, r8d
@@ -420,6 +455,9 @@ custom_sync:
 .next_saved:
     inc dword [rsp+0x2C]
     jmp .copy_saved
+.read_fail:
+    mov rcx, [rsp+0x40]
+    call [__imp_CloseHandle]
 .init_order:
     mov dword [rsp+0x28], 0
 .append_all:
@@ -539,17 +577,19 @@ queue_add_track:
     add rsp, 0x38
     ret
 
-queue_remove_track:
+; 仅修改内存的队列移除（不写盘、不重建视图）；eax=1 已移除，0 未找到
+; 修复 R4/F-09：供批量移除循环复用
+queue_remove_track_raw:
     sub rsp, 0x38
     mov [rsp+0x20], ecx
     mov r8d, [rel g_queue_count]
     test r8d, r8d
-    jz .done
+    jz .not_found
     lea r9, [rel g_queue_order]
     xor eax, eax
 .find:
     cmp eax, r8d
-    jge .done
+    jge .not_found
     cmp [r9+rax*4], ecx
     je .found
     inc eax
@@ -568,6 +608,19 @@ queue_remove_track:
 .dec:
     dec r8d
     mov [rel g_queue_count], r8d
+    mov eax, 1
+    add rsp, 0x38
+    ret
+.not_found:
+    xor eax, eax
+    add rsp, 0x38
+    ret
+
+queue_remove_track:
+    sub rsp, 0x28
+    call queue_remove_track_raw
+    test eax, eax
+    jz .done
     call queue_save_file
     cmp dword [rel g_view], VIEW_QUEUE
     jne .redraw
@@ -576,7 +629,7 @@ queue_remove_track:
 .redraw:
     call invalidate_window
 .done:
-    add rsp, 0x38
+    add rsp, 0x28
     ret
 
 queue_clear:
@@ -628,16 +681,8 @@ append_import_indices:
     ret
 
 history_init:
-    push rdi
-    push rsi
-    lea rsi, [rel base_history]
-    lea rdi, [rel g_history_order]
-    mov ecx, base_history_count
-    cld
-    rep movsd
-    mov dword [rel g_history_count], base_history_count
-    pop rsi
-    pop rdi
+    ; 无内置演示曲目：初始历史为空
+    mov dword [rel g_history_count], 0
     ret
 
 history_clear:
@@ -657,6 +702,8 @@ history_clear:
 history_record_current:
     sub rsp, 0x28
     mov eax, [rel g_current]
+    cmp eax, TRACK_COUNT
+    jl .done
     mov ecx, [rel g_history_count]
     lea rdx, [rel g_history_order]
     test ecx, ecx

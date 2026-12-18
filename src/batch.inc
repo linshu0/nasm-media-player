@@ -3,7 +3,7 @@
 ; ============================================================
 section .bss
 g_multi_select      resd 1
-g_checked_tracks    resb 64
+g_checked_tracks    resb MAX_TRACKS
 g_btn_multi_x       resd 1
 g_batch_all_x       resd 1
 g_batch_playlist_x  resd 1
@@ -45,7 +45,7 @@ batch_reset:
     lea r8, [rel g_checked_tracks]
     xor r9d, r9d
 .clr:
-    cmp r9d, 64
+    cmp r9d, MAX_TRACKS
     jge .done
     mov byte [r8+r9], 0
     inc r9d
@@ -57,7 +57,7 @@ batch_clear_checks:
     lea r8, [rel g_checked_tracks]
     xor r9d, r9d
 .clr:
-    cmp r9d, 64
+    cmp r9d, MAX_TRACKS
     jge .done
     mov byte [r8+r9], 0
     inc r9d
@@ -303,11 +303,13 @@ batch_remove_from_playlist:
     je .next
     mov ecx, [rsp+0x20]
     mov edx, eax
-    call playlist_remove_track
+    call playlist_remove_track_raw
 .next:
     inc dword [rsp+0x24]
     jmp .loop
 .finish:
+    ; 修复 R4/F-09：批量循环只改内存，结束时统一保存一次
+    call playlists_save
     call batch_clear_checks
     call rebuild_view
     call layout_update
@@ -330,11 +332,13 @@ batch_remove_from_queue:
     cmp byte [r8+rax], 0
     je .next
     mov ecx, eax
-    call queue_remove_track
+    call queue_remove_track_raw
 .next:
     inc dword [rsp+0x20]
     jmp .loop
 .finish:
+    ; 修复 R4/F-09：批量循环只改内存，结束时统一保存一次
+    call queue_save_file
     call batch_clear_checks
     call rebuild_view
     call layout_update

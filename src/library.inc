@@ -2,9 +2,10 @@
 ; 媒体库持久化、批量导入
 ; ============================================================
 section .bss
+LIBRARY_BUF_BYTES equ 16 + MAX_TRACKS*(1040+4)
 g_import_silent resd 1
 g_library_path  resb 1040
-g_library_buf   resb 131072
+g_library_buf   resb LIBRARY_BUF_BYTES
 g_batch_path    resb 1040
 g_batch_full_path resb 1040
 
@@ -48,7 +49,7 @@ save_library:
     jz .next
     mov rdi, [rsp+0x38]
     lea r8, [rel g_library_buf]
-    lea r8, [r8+131070]
+    add r8, LIBRARY_BUF_BYTES-2
 .copy_path:
     cmp rdi, r8
     jae .next
@@ -61,7 +62,7 @@ save_library:
     jmp .copy_path
 .append_eol:
     lea r8, [rel g_library_buf]
-    lea r8, [r8+131068]
+    add r8, LIBRARY_BUF_BYTES-4
     cmp rdi, r8
     jae .next
     mov word [rdi], 0x000D
@@ -102,13 +103,19 @@ load_library:
     mov dword [rsp+0x40], 0
     mov rcx, rax
     lea rdx, [rel g_library_buf]
-    mov r8d, 131070
+    mov r8d, LIBRARY_BUF_BYTES-2
     lea r9, [rsp+0x40]
     mov qword [rsp+0x20], 0
     call [__imp_ReadFile]
+    mov [rsp+0x44], eax
     mov rcx, [rsp+0x38]
     call [__imp_CloseHandle]
+    ; 修复 F-15：ReadFile 失败或 UTF-16 字节数为奇数时拒绝解析
+    cmp dword [rsp+0x44], 0
+    je .load_fail
     mov eax, [rsp+0x40]
+    test eax, 1
+    jnz .load_fail
     lea rdx, [rel g_library_buf]
     mov word [rdx+rax], 0
     mov dword [rel g_import_silent], 1
@@ -167,6 +174,9 @@ load_library:
     call rebuild_view
     call layout_update
     call invalidate_window
+    jmp .done
+.load_fail:
+    mov dword [rel g_import_silent], 0
 .done:
     add rsp, 0x68
     ret
@@ -417,6 +427,10 @@ clear_import_library:
     call bass_release_stream
 .current_ok:
     mov dword [rel g_track_count], TRACK_COUNT
+    ; 修复 R1/F-06：清空导入槽位的元数据/歌词并释放封面缓存，避免新曲目复用下标串用旧数据
+    call metadata_clear_imported
+    call lyrics_clear_imported
+    call cover_dispose
     call playlists_drop_removed_tracks
     call history_init
     mov eax, [rel g_selected]

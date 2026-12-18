@@ -23,8 +23,10 @@ IMPORT lstrcatW
 IMPORT lstrlenW
 IMPORT lstrcmpiW
 IMPORT lstrcpynW
+IMPORT CompareStringOrdinal
 IMPORT MultiByteToWideChar
 IMPORT LoadLibraryW
+IMPORT FreeLibrary
 IMPORT GetProcAddress
 IMPORT GetCommandLineW
 IMPORT CommandLineToArgvW
@@ -33,7 +35,11 @@ IMPORT CreateMutexW
 IMPORT GetLastError
 IMPORT Sleep
 ; user32
-IMPORT SetProcessDpiAwarenessContext
+; 修复 10F：SetProcessDpiAwarenessContext / GetDpiForWindow / GetDpiForSystem
+; 不再静态导入，改为启动时 GetProcAddress 动态解析并提供旧系统回退
+IMPORT GetDC
+IMPORT ReleaseDC
+IMPORT GetDeviceCaps
 IMPORT RegisterClassExW
 IMPORT CreateWindowExW
 IMPORT ShowWindow
@@ -51,8 +57,6 @@ IMPORT RoUninitialize
 IMPORT RoGetActivationFactory
 IMPORT WindowsCreateString
 IMPORT WindowsDeleteString
-IMPORT GetDpiForWindow
-IMPORT GetDpiForSystem
 IMPORT GetEnvironmentVariableW
 IMPORT SetMapMode
 IMPORT SetWindowExtEx
@@ -129,6 +133,7 @@ IMPORT SendDlgItemMessageW
 IMPORT AddFontResourceExW
 IMPORT RemoveFontResourceExW
 IMPORT GetFontResourceInfoW
+IMPORT GetTextFaceW
 IMPORT CreateFontW
 IMPORT DeleteObject
 IMPORT SelectObject
@@ -198,10 +203,10 @@ PLAYER_H        equ 68
 CAPTION_BTN_W   equ 46
 MIN_WIN_W       equ 1100
 MIN_WIN_H       equ 700
-MAX_USER_PLAYLISTS equ 4
+MAX_USER_PLAYLISTS equ 8
 VIEW_USER_BASE  equ 8
-VIEW_MAX        equ 12
-VIEW_SETTINGS   equ 12
+VIEW_MAX        equ 16
+VIEW_SETTINGS   equ 16
 PLAYLIST_TRACK_STRIDE equ 256
 SET_SEG_W       equ 72
 SET_SEG_H       equ 30
@@ -374,6 +379,8 @@ g_font_icon_14  resq 1
 g_font_icon_16  resq 1
 g_font_icon_18  resq 1
 g_font_icon_20  resq 1
+g_icon_face     resq 1
+g_font_probe_face resw 64
 g_ui_face       resb 128
 g_custom_font_loaded resb 520
 
@@ -421,28 +428,38 @@ global Entry
 
 Entry:
     sub rsp, 0x28
-    mov rcx, -4
-    call [__imp_SetProcessDpiAwarenessContext]
+    call dpi_enable_awareness
     call dpi_init
 
     xor ecx, ecx
     call [__imp_GetModuleHandleW]
     mov [rel g_hInst], rax
-    lea rsi, [rel tracks]
-    lea rdi, [rel g_tracks]
-    mov ecx, TRACK_COUNT*TRACK_SIZE/8
-    cld
-    rep movsq
-    mov dword [rel g_track_count], TRACK_COUNT
+    ; 已移除内置演示曲目：曲库初始为空，仅给播放栏写入占位文本
+    mov dword [rel g_track_count], 0
+    lea rax, [rel g_tracks]
+    lea rdx, [rel s_pb_idle]
+    mov [rax+0], rdx
+    lea rdx, [rel s_empty]
+    mov [rax+8], rdx
+    mov [rax+16], rdx
+    mov [rax+24], rdx
+    mov dword [rax+32], 0
+    mov dword [rax+36], 0
+    mov qword [rax+40], 0
+    mov dword [rax+48], 0x00F7590A
+    mov dword [rax+52], 0x00FFB626
+    mov dword [rax+56], 0x00AE3F0B
+    mov byte [rax+60], 0
+    mov qword [rax+64], 0
     mov dword [rel g_scroll_top], 0
     mov dword [rel g_view], 0
     mov dword [rel g_right_hidden], 0
     call rebuild_queue_order
     call rebuild_view
     call history_init
-    mov dword [rel g_current], INITIAL_TRACK
-    mov dword [rel g_selected], INITIAL_TRACK
-    mov dword [rel g_pos_tenths], INITIAL_POS_TENTHS
+    mov dword [rel g_current], 0
+    mov dword [rel g_selected], 0
+    mov dword [rel g_pos_tenths], 0
     mov dword [rel g_playing], 0
     mov dword [rel g_hover_row], -1
     mov dword [rel g_hover_btn], -1
@@ -944,31 +961,67 @@ init_app_path:
 ; ============================================================
 ; 安全路径拼接：目标缓冲区至少 1040 字节（520 个 UTF-16 字符）
 ; ============================================================
-; rcx=目标, rdx=源；最多复制 519 字符并保证 NUL 结尾
+PATH_BUF_CHARS equ 520
+; rcx=目标, rdx=源；返回 eax=1 完整复制，0 源为空/超长（目标置空串）
+; 修复 F-01/F-05/F-23：不再静默截断，调用方可判断失败
 path_copy:
-    sub rsp, 0x28
-    mov r8d, 520
+    sub rsp, 0x38
+    mov [rsp+0x20], rcx
+    mov [rsp+0x28], rdx
+    test rcx, rcx
+    jz .fail
+    test rdx, rdx
+    jz .fail_zero
+    mov rcx, rdx
+    call [__imp_lstrlenW]
+    cmp eax, PATH_BUF_CHARS-1
+    jae .fail_zero
+    mov r8d, eax
+    inc r8d
+    mov rcx, [rsp+0x20]
+    mov rdx, [rsp+0x28]
     call [__imp_lstrcpynW]
-    add rsp, 0x28
+    mov eax, 1
+    add rsp, 0x38
+    ret
+.fail_zero:
+    mov rcx, [rsp+0x20]
+    mov word [rcx], 0
+.fail:
+    xor eax, eax
+    add rsp, 0x38
     ret
 
-; rcx=目标, rdx=后缀；按剩余空间截断追加，保证 NUL 结尾
+; rcx=目标, rdx=后缀；返回 eax=1 完整追加，0 空间不足/无效（目标保持不变）
+; 修复 F-01/F-05/F-23：不再静默截断
 path_append:
     sub rsp, 0x38
     mov [rsp+0x20], rcx
     mov [rsp+0x28], rdx
+    test rcx, rcx
+    jz .fail
+    test rdx, rdx
+    jz .fail
     call [__imp_lstrlenW]
     mov [rsp+0x30], eax
-    cmp eax, 519
-    jae .done
-    mov rdx, [rsp+0x20]
-    mov ecx, eax
-    lea rcx, [rdx+rcx*2]
+    mov rcx, [rsp+0x28]
+    call [__imp_lstrlenW]
+    mov [rsp+0x34], eax
+    add eax, [rsp+0x30]
+    cmp eax, PATH_BUF_CHARS-1
+    jae .fail
+    mov rcx, [rsp+0x20]
+    mov edx, [rsp+0x30]
+    lea rcx, [rcx+rdx*2]
     mov rdx, [rsp+0x28]
-    mov r8d, 520
-    sub r8d, [rsp+0x30]
+    mov r8d, [rsp+0x34]
+    inc r8d
     call [__imp_lstrcpynW]
-.done:
+    mov eax, 1
+    add rsp, 0x38
+    ret
+.fail:
+    xor eax, eax
     add rsp, 0x38
     ret
 
@@ -1114,6 +1167,11 @@ font_pick_custom:
     call open_font_dialog
     test eax, eax
     jz .done
+    ; 修复 R2/F-07：字体路径持久化字段仅 260 字符，超限时明确拒绝
+    lea rcx, [rel g_open_path]
+    call [__imp_lstrlenW]
+    cmp eax, 259
+    jg .too_long
     lea rcx, [rel g_open_path]
     call font_try_custom_path
     test eax, eax
@@ -1133,12 +1191,110 @@ font_pick_custom:
     lea r8, [rel s_app_name]
     mov r9d, 0x30
     call [__imp_MessageBoxW]
+    jmp .done
+.too_long:
+    xor ecx, ecx
+    lea rdx, [rel s_path_too_long]
+    lea r8, [rel s_app_name]
+    mov r9d, 0x30
+    call [__imp_MessageBoxW]
 .done:
     add rsp, 0x38
     ret
 
+; ============================================================
+; 图标字体探测与回退（修复 F-03/R2 Win10 缺失 Segoe Fluent Icons）
+; ============================================================
+; rcx=字体族名；返回 eax=1 表示 GDI 实际选中了该字体（非替代字体）
+icon_face_available:
+    sub rsp, 0xA8
+    mov [rsp+0x70], rcx
+    mov qword [rsp+0x20], 400
+    mov qword [rsp+0x28], 0
+    mov qword [rsp+0x30], 0
+    mov qword [rsp+0x38], 0
+    mov qword [rsp+0x40], 1
+    mov qword [rsp+0x48], 0
+    mov qword [rsp+0x50], 0
+    mov qword [rsp+0x58], 0
+    mov qword [rsp+0x60], 0
+    mov qword [rsp+0x68], rcx
+    mov ecx, -16
+    xor edx, edx
+    xor r8d, r8d
+    xor r9d, r9d
+    call [__imp_CreateFontW]
+    test rax, rax
+    jz .no
+    mov [rsp+0x78], rax
+    xor ecx, ecx
+    call [__imp_CreateCompatibleDC]
+    test rax, rax
+    jz .del_font
+    mov [rsp+0x80], rax
+    mov rcx, rax
+    mov rdx, [rsp+0x78]
+    call [__imp_SelectObject]
+    mov [rsp+0x88], rax
+    mov dword [rsp+0x98], 0
+    mov rcx, [rsp+0x80]
+    lea rdx, [rel g_font_probe_face]
+    mov r8d, 64
+    call [__imp_GetTextFaceW]
+    test eax, eax
+    jz .restore
+    lea rcx, [rel g_font_probe_face]
+    mov rdx, [rsp+0x70]
+    call [__imp_lstrcmpiW]
+    test eax, eax
+    jnz .restore
+    mov dword [rsp+0x98], 1
+.restore:
+    mov rcx, [rsp+0x80]
+    mov rdx, [rsp+0x88]
+    call [__imp_SelectObject]
+    mov rcx, [rsp+0x80]
+    call [__imp_DeleteDC]
+    mov rcx, [rsp+0x78]
+    call [__imp_DeleteObject]
+    mov eax, [rsp+0x98]
+    add rsp, 0xA8
+    ret
+.del_font:
+    mov rcx, [rsp+0x78]
+    call [__imp_DeleteObject]
+.no:
+    xor eax, eax
+    add rsp, 0xA8
+    ret
+
+; 选择可用图标字体：Segoe Fluent Icons (Win11) → Segoe MDL2 Assets (Win10) → 原行为
+resolve_icon_face:
+    sub rsp, 0x28
+    mov qword [rel g_icon_face], 0
+    lea rcx, [rel s_font_icons]
+    call icon_face_available
+    test eax, eax
+    jz .try_mdl2
+    lea rax, [rel s_font_icons]
+    mov [rel g_icon_face], rax
+    jmp .done
+.try_mdl2:
+    lea rcx, [rel s_font_icons_mdl2]
+    call icon_face_available
+    test eax, eax
+    jz .done
+    lea rax, [rel s_font_icons_mdl2]
+    mov [rel g_icon_face], rax
+    ; Segoe MDL2 Assets 缺少 U+E917（clock），改用 U+E121（已验证字形存在）
+    mov word [rel s_ico_clock], 0xE121
+.done:
+    add rsp, 0x28
+    ret
+
 load_fonts:
     sub rsp, 0x28
+    call resolve_icon_face
     ; 注册 Regular
     lea rcx, [rel g_font_path]
     lea rdx, [rel g_path_buf]
@@ -1283,6 +1439,10 @@ make_font:
     test r8d, r8d
     jz .face
     lea rax, [rel s_font_icons]
+    mov rdx, [rel g_icon_face]
+    test rdx, rdx
+    jz .face
+    mov rax, rdx
 .face:
     mov [rsp+0x68], rax
     mov ecx, ecx
@@ -1326,7 +1486,7 @@ reload_ui_fonts:
 ; 实心刷缓存：ecx=颜色，返回 rax=HBRUSH（同色复用，最多缓存 64 种）
 ; 实心刷缓存：ecx=颜色，返回 rax=HBRUSH；哈希直达 + 线性探测，最多缓存 64 种
 get_solid_brush:
-    sub rsp, 0x38
+    sub rsp, 0x48
     mov [rsp+0x20], ecx
     mov eax, ecx
     mov edx, ecx
@@ -1353,34 +1513,72 @@ get_solid_brush:
     mov edx, [r9+rax*4]
     lea r8, [rel g_brush_cache_hnd]
     mov rax, [r8+rdx*8]
-    add rsp, 0x38
+    add rsp, 0x48
     ret
 .create:
+    mov [rsp+0x28], eax          ; 实际探测到的空槽（修复 F-02）
     mov ecx, [rsp+0x20]
     call [__imp_CreateSolidBrush]
+    mov [rsp+0x30], rax
     mov edx, [rel g_brush_cache_count]
     cmp edx, 64
-    jge .done
+    jl .insert
+    ; 缓存满：释放旧句柄并重置哈希表，避免无管理对象泄漏（F-02）
+    mov dword [rsp+0x38], 0
+.clear_loop:
+    mov eax, [rsp+0x38]
+    cmp eax, 64
+    jge .clear_arrays
+    lea r8, [rel g_brush_cache_hnd]
+    mov rcx, [r8+rax*8]
+    test rcx, rcx
+    jz .clear_next
+    call [__imp_DeleteObject]
+.clear_next:
+    inc dword [rsp+0x38]
+    jmp .clear_loop
+.clear_arrays:
+    mov dword [rsp+0x38], 0
+.zero_loop:
+    mov eax, [rsp+0x38]
+    cmp eax, 64
+    jge .reset_done
+    lea r8, [rel g_brush_cache_hnd]
+    mov qword [r8+rax*8], 0
+    lea r8, [rel g_brush_hash_col]
+    mov dword [r8+rax*4], 0
+    lea r8, [rel g_brush_hash_slot]
+    mov dword [r8+rax*4], 0
+    inc dword [rsp+0x38]
+    jmp .zero_loop
+.reset_done:
+    mov dword [rel g_brush_cache_count], 0
+    mov eax, [rsp+0x24]
+    mov [rsp+0x28], eax
+.insert:
+    mov edx, [rel g_brush_cache_count]
     lea r8, [rel g_brush_cache_col]
     mov ecx, [rsp+0x20]
     mov [r8+rdx*4], ecx
     lea r9, [rel g_brush_cache_hnd]
-    mov [r9+rdx*8], rax
+    mov r10, [rsp+0x30]
+    mov [r9+rdx*8], r10
     mov r10d, [rsp+0x20]
     inc r10d
-    mov ecx, [rsp+0x24]
+    mov ecx, [rsp+0x28]
     lea r8, [rel g_brush_hash_col]
     mov [r8+rcx*4], r10d
     lea r9, [rel g_brush_hash_slot]
     mov [r9+rcx*4], edx
     inc dword [rel g_brush_cache_count]
+    mov rax, [rsp+0x30]
 .done:
-    add rsp, 0x38
+    add rsp, 0x48
     ret
 
 ; 实线笔缓存：ecx=颜色，返回 rax=HPEN（1px，最多缓存 32 种）
 get_solid_pen:
-    sub rsp, 0x38
+    sub rsp, 0x48
     mov [rsp+0x20], ecx
     mov eax, ecx
     mov edx, ecx
@@ -1407,31 +1605,69 @@ get_solid_pen:
     mov edx, [r9+rax*4]
     lea r8, [rel g_pen_cache_hnd]
     mov rax, [r8+rdx*8]
-    add rsp, 0x38
+    add rsp, 0x48
     ret
 .create:
+    mov [rsp+0x28], eax          ; 实际探测到的空槽（修复 F-02）
     xor ecx, ecx
     mov edx, 1
     mov r8d, [rsp+0x20]
     call [__imp_CreatePen]
+    mov [rsp+0x30], rax
     mov edx, [rel g_pen_cache_count]
     cmp edx, 32
-    jge .done
+    jl .insert
+    ; 缓存满：释放并重置（F-02）
+    mov dword [rsp+0x38], 0
+.clear_loop:
+    mov eax, [rsp+0x38]
+    cmp eax, 32
+    jge .clear_arrays
+    lea r8, [rel g_pen_cache_hnd]
+    mov rcx, [r8+rax*8]
+    test rcx, rcx
+    jz .clear_next
+    call [__imp_DeleteObject]
+.clear_next:
+    inc dword [rsp+0x38]
+    jmp .clear_loop
+.clear_arrays:
+    mov dword [rsp+0x38], 0
+.zero_loop:
+    mov eax, [rsp+0x38]
+    cmp eax, 32
+    jge .reset_done
+    lea r8, [rel g_pen_cache_hnd]
+    mov qword [r8+rax*8], 0
+    lea r8, [rel g_pen_hash_col]
+    mov dword [r8+rax*4], 0
+    lea r8, [rel g_pen_hash_slot]
+    mov dword [r8+rax*4], 0
+    inc dword [rsp+0x38]
+    jmp .zero_loop
+.reset_done:
+    mov dword [rel g_pen_cache_count], 0
+    mov eax, [rsp+0x24]
+    mov [rsp+0x28], eax
+.insert:
+    mov edx, [rel g_pen_cache_count]
     lea r8, [rel g_pen_cache_col]
     mov ecx, [rsp+0x20]
     mov [r8+rdx*4], ecx
     lea r9, [rel g_pen_cache_hnd]
-    mov [r9+rdx*8], rax
+    mov r10, [rsp+0x30]
+    mov [r9+rdx*8], r10
     mov r10d, [rsp+0x20]
     inc r10d
-    mov ecx, [rsp+0x24]
+    mov ecx, [rsp+0x28]
     lea r8, [rel g_pen_hash_col]
     mov [r8+rcx*4], r10d
     lea r9, [rel g_pen_hash_slot]
     mov [r9+rcx*4], edx
     inc dword [rel g_pen_cache_count]
+    mov rax, [rsp+0x30]
 .done:
-    add rsp, 0x38
+    add rsp, 0x48
     ret
 
 fill_rect:
@@ -1678,14 +1914,33 @@ WndProc:
 .dpichanged:
     cmp dword [rel g_dpi_override], 0
     jne .dpichanged_done
+    ; 修复 F-12/R8：wParam 低字=新 DPI X、高字=新 DPI Y；校验两方向，优先取有效 X，否则取有效 Y
     mov eax, r14d
     and eax, 0xFFFF
+    mov edx, r14d
+    shr edx, 16
+    and edx, 0xFFFF
     cmp eax, 48
-    jb .dpichanged_rect
+    jb .dpi_try_y
     cmp eax, 480
-    ja .dpichanged_rect
+    ja .dpi_try_y
     mov [rel g_dpi], eax
+    jmp .dpichanged_rect
+.dpi_try_y:
+    cmp edx, 48
+    jb .dpichanged_rect
+    cmp edx, 480
+    ja .dpichanged_rect
+    mov [rel g_dpi], edx
 .dpichanged_rect:
+    test r15, r15
+    jz .dpichanged_done
+    mov eax, [r15+8]
+    cmp eax, [r15]
+    jle .dpichanged_done
+    mov eax, [r15+12]
+    cmp eax, [r15+4]
+    jle .dpichanged_done
     mov rcx, r12
     xor edx, edx
     mov r8d, [r15]
@@ -3432,6 +3687,11 @@ toggle_current_favorite:
 
 toggle_play_sim:
     sub rsp, 0x28
+    cmp dword [rel g_track_count], 0
+    jg .has_tracks
+    add rsp, 0x28
+    ret
+.has_tracks:
     cmp dword [rel g_playing], 0
     je .play
     mov dword [rel g_playing], 0
@@ -5621,33 +5881,6 @@ draw_player_bar:
     add r8d, 10
     mov r9d, 155
     call text_line
-    ; 空库时明确标记当前播放栏为演示曲目
-    cmp dword [rel g_track_count], TRACK_COUNT
-    jg .pb_no_demo_badge
-    mov rcx, 124
-    mov edx, [rsp+0x2C]
-    add edx, 14
-    mov r8d, 36
-    mov r9d, 20
-    mov r10d, 10
-    mov r11d, [rel g_clr_sidebar]
-    call round_fill
-    mov rcx, 124
-    mov edx, [rsp+0x2C]
-    add edx, 14
-    mov r8d, 36
-    mov r9d, 20
-    mov r10d, 10
-    mov r11d, [rel g_clr_card_border]
-    call round_outline
-    SET_TEXT g_font_11, g_clr_text2, FLAG_CENTER, 20
-    lea rcx, [rel s_demo_badge]
-    mov edx, 124
-    mov r8d, [rsp+0x2C]
-    add r8d, 14
-    mov r9d, 36
-    call text_line
-.pb_no_demo_badge:
     ; 艺术家
     SET_TEXT g_font_11, g_clr_text2, FLAG_LEFT, 18
     mov rax, [rsp+0x20]

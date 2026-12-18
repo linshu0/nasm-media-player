@@ -55,8 +55,9 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 - 新增 API：同步更新 `tools\gen_imports.ps1` 的 DLL 列表与 `build.ps1` 的 `$libs`，再重新生成导入库。
 - 新增设置字段：提升 `settings.dat` 版本并在 `settings_load` 中保留旧版兼容。
 - 文件写入统一用 `write_file_atomic`；队列写盘使用脏标记延迟合并。
-- 界面字符串/种子数据优先放到 `tools\gen_data.py` / `tools\seed.json` 并重新生成 `src\data.inc`。
+- 界面字符串/常量优先放到 `tools\gen_data.py` / `tools\seed.json` 并重新生成 `src\data.inc`（`TRACK_COUNT=0`，`seed.json` 中的曲目/歌单不再参与输出）。
 - 临时诊断：可通过 `debug.inc` 的隐藏命令 `WM_COMMAND 0x1F00` 导出状态；修复后务必移除临时字段和调试代码。
+- 修改数据文件格式时必须提升版本号并在加载端保留旧版本迁移；旧版 12 首演示曲目偏移按“≥12 减 12、<12 丢弃/置 0”处理。
 
 ## 5. 调试与排查
 
@@ -103,6 +104,14 @@ $exe = '.\dist\MediaPlayer.exe'
 - 测试套件已扩展为 14 组、预计约 301 项断言，但**尚未在版本 2.2 上完整重跑**。
 - 已完成定向验证：OGG 无封面/正面封面/多图/坏 base64/截断 PICTURE、真实 M4A PNG/JPEG/无封面、FLAC 与 ID3v2.4 共享路径回归、设置页搜索过滤、批量多选补充、空库导入按钮。
 - 未自动覆盖/未验证项：真实多显示器混合 DPI、托盘右键点击、SMTC 外部面板、IME 在 144 DPI 的候选窗位置、安装器实际安装/卸载、文件夹选择器 UI、歌词滚动高亮、拖放文件夹、进度条拖动全语义、循环曲末行为、自定义顺序移动、窗口位置恢复等。
+
+**版本 2.3 状态（2026-12-18 数据迁移收尾）**：
+
+- 变更：删除内置演示曲目（`TRACK_COUNT=0`）；`MAX_TRACKS=256`、`MAX_IMPORTS=256`、`MAX_USER_PLAYLISTS=8`、`VIEW_MAX/VIEW_SETTINGS=16`；批量勾选位扩为 `MAX_TRACKS`；数据格式升级（`settings.dat` v9、`playlists.dat` v3、`metadata.dat` v2、`lyrics.dat` v3、`queue.dat` v3、`custom_order.dat` v2、`history.dat` v2）并带旧索引迁移（旧索引 ≥12 减 12、<12 丢弃/置 0）；同时包含审计修复 R1/R2/R4/R5/R6/R8（代码）、F-04、F-10/F-11/F-12/F-14/F-15/F-17/F-18/F-22、标签/路径容量常量集中，以及较新 DPI API 的运行时解析与旧系统回退。
+- 构建：`dist\MediaPlayer.exe` 158208 字节，SHA-256 `1fa0f486e3bc075e05528eec0aed5d5d89cb93d684965b2d3a7a066199cf1cbb`；L0 构建通过。
+- 验证：隔离目录 L1 定向验证：数据迁移 **62/62** 项通过（空库启动/关闭、导入 1 首并重启恢复、旧格式 `.dat` 迁移对应原曲目、8 个歌单保存/加载与第 9 个拒绝、勾选 100 首批量加入歌单/队列与 `queue.dat` v3 100 条）；审计收尾 **22/22** 项通过（Unicode 搜索、代理对边界、设置搜索头部控件、DPI 覆盖 144、缺失 `bass_fx.dll`/`bass.dll` 回退、截断 `.dat` 拒绝）；未写真实 `dist` 数据。
+- 未执行：完整 14 组套件（其中 12+32 首上限、`settings.dat` v8、`playlists.dat` 升 v2、演示曲目占位等旧断言需先按 v2.3 更新）与 117 项压力测试重跑；安装器/便携包重建；发布产物未做真实安装回归；真实混合 DPI 双屏与 Windows 10 旧版本实机装载未验证。
+- 静态门禁：`tools\static_gate.py`（只读，检查 ReadFile/WriteFile 返回值与路径调用点，只报疑点）。
 
 **后续测试工程化建议**：
 

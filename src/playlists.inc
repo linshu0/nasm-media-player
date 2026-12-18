@@ -4,6 +4,8 @@
 PLAYLIST_REC_SIZE_V1 equ 388
 PLAYLIST_REC_SIZE_V2 equ 908
 PLAYLIST_COVER_BYTES equ 520
+PLAYLIST_VERSION equ 3
+PLAYLISTS_BUF_BYTES equ 12 + MAX_USER_PLAYLISTS*PLAYLIST_REC_SIZE_V2
 
 section .bss
 g_user_playlist_count resd 1
@@ -12,11 +14,11 @@ g_user_playlist_names resb MAX_USER_PLAYLISTS*128
 g_user_playlist_covers resb MAX_USER_PLAYLISTS*PLAYLIST_COVER_BYTES
 g_user_playlist_tracks resd MAX_USER_PLAYLISTS*64
 g_playlists_path resb 1040
-g_playlists_buf resb 4096
+g_playlists_buf resb PLAYLISTS_BUF_BYTES
 
 section .data
 playlist_magic   dd 0x4C50504D
-playlist_version dd 2
+playlist_version dd PLAYLIST_VERSION
 s_mi_playlist_cover:
     dw 0x8BBE, 0x7F6E, 0x5C01, 0x9762, 0
 s_mi_playlist_cover_clear:
@@ -56,6 +58,8 @@ playlist_compact:
     cmp eax, edx
     jge .store
     mov r11d, [r10+rax*4]
+    cmp r11d, TRACK_COUNT
+    jb .skip
     cmp r11d, [rel g_track_count]
     jae .skip
     mov [r10+r9*4], r11d
@@ -75,7 +79,7 @@ playlists_save:
     sub rsp, 0x68
     lea rax, [rel g_playlists_buf]
     mov dword [rax], 0x4C50504D
-    mov dword [rax+4], 2
+    mov dword [rax+4], PLAYLIST_VERSION
     mov ecx, [rel g_user_playlist_count]
     mov [rax+8], ecx
     mov dword [rsp+0x40], 0
@@ -155,10 +159,12 @@ playlists_load:
     mov dword [rsp+0x48], 0
     mov rcx, rax
     lea rdx, [rel g_playlists_buf]
-    mov r8d, 4096
+    mov r8d, PLAYLISTS_BUF_BYTES
     lea r9, [rsp+0x48]
     mov qword [rsp+0x20], 0
     call [__imp_ReadFile]
+    test eax, eax
+    jz .read_fail
     mov rcx, [rsp+0x40]
     call [__imp_CloseHandle]
     mov eax, [rsp+0x48]
@@ -171,30 +177,29 @@ playlists_load:
     cmp ecx, 1
     je .ver1
     cmp ecx, 2
+    je .ver2
+    cmp ecx, 3
     jne .no_file
-    mov dword [rsp+0x38], 2
+.ver2:
+    mov [rsp+0x38], ecx
     mov dword [rsp+0x3C], PLAYLIST_REC_SIZE_V2
     jmp .ver_ok
 .ver1:
     mov dword [rsp+0x38], 1
     mov dword [rsp+0x3C], PLAYLIST_REC_SIZE_V1
 .ver_ok:
-    mov eax, [rsp+0x48]
-    sub eax, 12
-    xor edx, edx
-    mov ecx, [rsp+0x3C]
-    div ecx
-    mov [rsp+0x50], eax
+    ; 修复 F-22：校验实际字节数覆盖 12 + count×record_size，拒绝截断文件
     lea rdx, [rel g_playlists_buf]
     mov eax, [rdx+8]
     cmp eax, MAX_USER_PLAYLISTS
     jle .count_limit
     mov eax, MAX_USER_PLAYLISTS
 .count_limit:
-    cmp eax, [rsp+0x50]
-    jle .count_ok
-    mov eax, [rsp+0x50]
-.count_ok:
+    mov ecx, eax
+    imul ecx, [rsp+0x3C]
+    add ecx, 12
+    cmp [rsp+0x48], ecx
+    jb .no_file
     mov [rsp+0x4C], eax
     mov [rel g_user_playlist_count], eax
     mov dword [rsp+0x54], 0
@@ -220,7 +225,7 @@ playlists_load:
     mov rdi, [rsp+0x60]
     mov word [rdi+126], 0
     cmp dword [rsp+0x38], 2
-    jne .no_cover
+    jb .no_cover
     mov eax, [rsp+0x54]
     imul eax, eax, PLAYLIST_COVER_BYTES
     lea rdi, [rel g_user_playlist_covers]
@@ -237,7 +242,7 @@ playlists_load:
 .no_cover:
     mov rsi, [rsp+0x58]
     cmp dword [rsp+0x38], 2
-    jne .count_v1
+    jb .count_v1
     add rsi, 648
     jmp .count_ok2
 .count_v1:
@@ -260,6 +265,29 @@ playlists_load:
     add rsi, 4
     mov ecx, 64
     rep movsd
+    ; v1/v2 曲目索引基于 12 首演示曲目：>=12 减 12，<12 置无效，再由 compact 过滤
+    cmp dword [rsp+0x38], 3
+    jae .migrated
+    mov eax, [rsp+0x54]
+    shl eax, 8
+    lea r8, [rel g_user_playlist_tracks]
+    add r8, rax
+    xor ecx, ecx
+.migrate_loop:
+    cmp ecx, 64
+    jge .migrated
+    mov eax, [r8+rcx*4]
+    cmp eax, LEGACY_TRACKS
+    jb .migrate_invalid
+    sub eax, LEGACY_TRACKS
+    mov [r8+rcx*4], eax
+    jmp .migrate_next
+.migrate_invalid:
+    mov dword [r8+rcx*4], 0xFFFFFFFF
+.migrate_next:
+    inc ecx
+    jmp .migrate_loop
+.migrated:
     mov ecx, [rsp+0x54]
     call playlist_compact
     inc dword [rsp+0x54]
@@ -269,6 +297,9 @@ playlists_load:
     pop rsi
     pop rdi
     ret
+.read_fail:
+    mov rcx, [rsp+0x40]
+    call [__imp_CloseHandle]
 .no_file:
     mov dword [rel g_user_playlist_count], 0
     add rsp, 0x68
@@ -365,6 +396,8 @@ playlist_add_track:
     mov [rsp+0x24], edx
     cmp ecx, [rel g_user_playlist_count]
     jae .fail
+    cmp edx, TRACK_COUNT
+    jb .fail
     cmp edx, [rel g_track_count]
     jae .fail
     mov eax, ecx
@@ -433,6 +466,11 @@ playlist_pick_cover:
     call open_image_dialog
     test eax, eax
     jz .done
+    ; 修复 R2/F-07：持久化字段仅 260 字符，超限时明确拒绝而不是静默截断
+    lea rcx, [rel g_open_path]
+    call [__imp_lstrlenW]
+    cmp eax, 259
+    jg .too_long
     mov eax, [rsp+0x20]
     imul eax, eax, PLAYLIST_COVER_BYTES
     lea rcx, [rel g_user_playlist_covers]
@@ -444,6 +482,13 @@ playlist_pick_cover:
     call playlist_cover_dispose_index
     call playlists_save
     call invalidate_window
+    jmp .done
+.too_long:
+    xor ecx, ecx
+    lea rdx, [rel s_path_too_long]
+    lea r8, [rel s_app_name]
+    mov r9d, 0x30
+    call [__imp_MessageBoxW]
 .done:
     add rsp, 0x38
     ret
@@ -599,12 +644,14 @@ playlist_delete:
     ret
 
 ; ecx=歌单索引, edx=曲目索引
-playlist_remove_track:
+; 仅修改内存的歌单移除（不写盘、不重建视图）；eax=1 已移除，0 未找到
+; 修复 R4/F-09：供批量移除循环复用
+playlist_remove_track_raw:
     sub rsp, 0x38
     mov [rsp+0x20], ecx
     mov [rsp+0x24], edx
     cmp ecx, [rel g_user_playlist_count]
-    jae .done
+    jae .not_found
     mov eax, ecx
     shl eax, 8
     lea r8, [rel g_user_playlist_tracks]
@@ -612,17 +659,16 @@ playlist_remove_track:
     lea r9, [rel g_user_playlist_counts]
     mov ecx, [r9+rcx*4]
     test ecx, ecx
-    jz .done
+    jz .not_found
     xor eax, eax
 .find:
     cmp eax, ecx
-    jge .done
+    jge .not_found
     cmp [r8+rax*4], edx
     je .found
     inc eax
     jmp .find
 .found:
-    ; shift left from eax+1
     mov edx, eax
 .shift:
     inc edx
@@ -638,6 +684,20 @@ playlist_remove_track:
     mov eax, [rsp+0x20]
     lea r9, [rel g_user_playlist_counts]
     mov [r9+rax*4], ecx
+    mov eax, 1
+    add rsp, 0x38
+    ret
+.not_found:
+    xor eax, eax
+    add rsp, 0x38
+    ret
+
+playlist_remove_track:
+    sub rsp, 0x38
+    mov [rsp+0x20], ecx
+    call playlist_remove_track_raw
+    test eax, eax
+    jz .done
     call playlists_save
     mov eax, [rsp+0x20]
     add eax, VIEW_USER_BASE

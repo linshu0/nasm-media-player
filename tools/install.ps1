@@ -100,7 +100,7 @@ if (-not $NoAssociations) {
 if (-not $NoAssociations) {
     New-Item -Path $uninstallKey -Force | Out-Null
     New-ItemProperty -Path $uninstallKey -Name 'DisplayName' -Value $appName -PropertyType String -Force | Out-Null
-    New-ItemProperty -Path $uninstallKey -Name 'DisplayVersion' -Value '2.2' -PropertyType String -Force | Out-Null
+    New-ItemProperty -Path $uninstallKey -Name 'DisplayVersion' -Value '2.3' -PropertyType String -Force | Out-Null
     New-ItemProperty -Path $uninstallKey -Name 'Publisher' -Value 'Local' -PropertyType String -Force | Out-Null
     New-ItemProperty -Path $uninstallKey -Name 'InstallLocation' -Value $installFull -PropertyType String -Force | Out-Null
     New-ItemProperty -Path $uninstallKey -Name 'DisplayIcon' -Value "$installedExe,0" -PropertyType String -Force | Out-Null

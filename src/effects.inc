@@ -40,6 +40,10 @@ section .text
 
 effects_init:
     sub rsp, 0x38
+    ; 修复 F-17：把 BASS_FX 句柄/函数指针/可用标记视为一个状态组统一回滚
+    mov qword [rel g_bass_fx_hmod], 0
+    mov qword [rel g_pBASS_FX_GetVersion], 0
+    mov qword [rel g_pBASS_FX_TempoCreate], 0
     mov dword [rel g_bass_fx_ok], 0
     mov dword [rel g_eq_fx_handle], 0
     lea rcx, [rel g_plugin_path]
@@ -57,16 +61,44 @@ effects_init:
     lea rdx, [rel bass_fx_fn_getversion]
     call [__imp_GetProcAddress]
     test rax, rax
-    jz .done
+    jz .fail_unload
     mov [rel g_pBASS_FX_GetVersion], rax
     mov rcx, [rel g_bass_fx_hmod]
     lea rdx, [rel bass_fx_fn_tempocreate]
     call [__imp_GetProcAddress]
     mov [rel g_pBASS_FX_TempoCreate], rax
     call [rel g_pBASS_FX_GetVersion]
+    test eax, eax
+    jz .fail_unload
     mov dword [rel g_bass_fx_ok], 1
+    jmp .done
+.fail_unload:
+    mov rcx, [rel g_bass_fx_hmod]
+    test rcx, rcx
+    jz .fail_clear
+    call [__imp_FreeLibrary]
+.fail_clear:
+    mov qword [rel g_bass_fx_hmod], 0
+    mov qword [rel g_pBASS_FX_GetVersion], 0
+    mov qword [rel g_pBASS_FX_TempoCreate], 0
+    mov dword [rel g_bass_fx_ok], 0
 .done:
     add rsp, 0x38
+    ret
+
+effects_shutdown:
+    sub rsp, 0x28
+    mov dword [rel g_bass_fx_ok], 0
+    mov qword [rel g_pBASS_FX_GetVersion], 0
+    mov qword [rel g_pBASS_FX_TempoCreate], 0
+    mov dword [rel g_eq_fx_handle], 0
+    mov rcx, [rel g_bass_fx_hmod]
+    test rcx, rcx
+    jz .done
+    call [__imp_FreeLibrary]
+    mov qword [rel g_bass_fx_hmod], 0
+.done:
+    add rsp, 0x28
     ret
 
 ; 将当前 EQ 预设应用到当前 BASS 流

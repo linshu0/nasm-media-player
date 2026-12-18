@@ -319,7 +319,13 @@ smtc_init:
     sub rsp, 0x98
     cmp dword [rel g_smtc_inited], 0
     jne .done
-    mov ecx, 1
+    ; 修复 F-14：局部接口指针先清零，失败出口统一逆序释放
+    mov qword [rsp+0x48], 0
+    mov qword [rsp+0x50], 0
+    mov qword [rsp+0x58], 0
+    ; 修复 F-15：主 UI 线程统一 STA（RO_INIT_SINGLETHREADED=0），
+    ; 与 Shell 文件夹选择器要求的 COINIT_APARTMENTTHREADED 一致
+    xor ecx, ecx
     call [__imp_RoInitialize]
     test eax, eax
     js .done
@@ -353,6 +359,7 @@ smtc_init:
     mov rcx, [rsp+0x48]
     mov rax, [rcx]
     call qword [rax+0x10]
+    mov qword [rsp+0x48], 0
     cmp dword [rsp+0x64], 0
     jl .fail_ro
     mov rcx, [rsp+0x50]
@@ -366,6 +373,7 @@ smtc_init:
     mov rcx, [rsp+0x50]
     mov rax, [rcx]
     call qword [rax+0x10]
+    mov qword [rsp+0x50], 0
     cmp dword [rsp+0x68], 0
     jl .fail_ro
     mov rax, [rsp+0x58]
@@ -419,6 +427,31 @@ smtc_init:
     call smtc_update_status
     jmp .done
 .fail_ro:
+    ; 修复 F-14：按取得顺序的逆序释放局部接口（controls → interop → activation factory）
+    mov rcx, [rsp+0x58]
+    test rcx, rcx
+    jz .fail_interop
+    mov rax, [rcx]
+    call qword [rax+0x10]
+    mov qword [rsp+0x58], 0
+.fail_interop:
+    mov rcx, [rsp+0x50]
+    test rcx, rcx
+    jz .fail_factory
+    mov rax, [rcx]
+    call qword [rax+0x10]
+    mov qword [rsp+0x50], 0
+.fail_factory:
+    mov rcx, [rsp+0x48]
+    test rcx, rcx
+    jz .fail_uninit
+    mov rax, [rcx]
+    call qword [rax+0x10]
+    mov qword [rsp+0x48], 0
+.fail_uninit:
+    mov qword [rel g_smtc_controls], 0
+    cmp dword [rel g_smtc_ro_inited], 0
+    je .done
     call [__imp_RoUninitialize]
     mov dword [rel g_smtc_ro_inited], 0
 .done:

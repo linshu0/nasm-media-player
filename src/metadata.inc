@@ -20,6 +20,10 @@ g_meta_orig_title   resq MAX_TRACKS
 g_meta_orig_artist  resq MAX_TRACKS
 g_meta_orig_album   resq MAX_TRACKS
 
+section .data
+meta_orig_arrays:
+    dq g_meta_orig_title, g_meta_orig_artist, g_meta_orig_album
+
 section .text
 
 metadata_build_path:
@@ -148,6 +152,8 @@ metadata_load:
     lea r9, [rsp+0x48]
     mov qword [rsp+0x20], 0
     call [__imp_ReadFile]
+    test eax, eax
+    jz .read_fail
     mov rcx, [rsp+0x40]
     call [__imp_CloseHandle]
     cmp dword [rsp+0x48], META_HEADER_BYTES
@@ -155,9 +161,83 @@ metadata_load:
     lea rdx, [rel g_meta_buf]
     cmp dword [rdx], 0x4154454D
     jne .invalid
-    cmp dword [rdx+4], 1
-    jne .invalid
+    mov eax, [rdx+4]
+    cmp eax, 1
+    je .check_v1
+    cmp eax, 2
+    je .check_v2
+    jmp .invalid
+.check_v1:
+    ; 修复 F-22：v1 必须覆盖 16 + 44×2080 字节
+    cmp dword [rsp+0x48], META_HEADER_BYTES + LEGACY_MAX_TRACKS*META_RECORD_BYTES
+    jb .invalid
+    jmp .migrate_v1
+.check_v2:
+    ; 修复 F-22：v2 必须覆盖 16 + 256×2080 字节
+    cmp dword [rsp+0x48], META_TOTAL_BYTES
+    jb .invalid
     jmp .apply
+.migrate_v1:
+    ; v1：旧 44 条记录中导入曲目位于 12..43，前移到 0..31，尾部清零
+    ; 目标下标始终小于源下标，从低到高复制不会覆盖未读源记录
+    lea rsi, [rel g_meta_buf]
+    add rsi, META_HEADER_BYTES
+    add rsi, LEGACY_TRACKS*META_RECORD_BYTES
+    lea rdi, [rel g_meta_buf]
+    add rdi, META_HEADER_BYTES
+    xor r8d, r8d
+.copy_loop:
+    cmp r8d, LEGACY_MAX_TRACKS - LEGACY_TRACKS
+    jge .copy_done
+    mov ecx, META_RECORD_BYTES/8
+    cld
+    rep movsq
+    inc r8d
+    jmp .copy_loop
+.copy_done:
+    ; 清零 32..MAX_TRACKS-1 记录
+    lea rdi, [rel g_meta_buf]
+    add rdi, META_HEADER_BYTES
+    add rdi, (LEGACY_MAX_TRACKS - LEGACY_TRACKS)*META_RECORD_BYTES
+    mov ecx, MAX_TRACKS - (LEGACY_MAX_TRACKS - LEGACY_TRACKS)
+    imul ecx, ecx, META_RECORD_BYTES/8
+    xor eax, eax
+    cld
+    rep stosq
+    ; 同步迁移 g_meta_orig_* 指针缓存：旧 12..43 -> 新 0..31，尾部清零
+    lea r10, [rel meta_orig_arrays]
+    xor r11d, r11d
+.orig_arrays:
+    cmp r11d, 3
+    jge .orig_done
+    mov r8, [r10+r11*8]
+    xor ecx, ecx
+.orig_shift:
+    cmp ecx, LEGACY_MAX_TRACKS - LEGACY_TRACKS
+    jge .orig_clear
+    mov rax, [r8+rcx*8+LEGACY_TRACKS*8]
+    mov [r8+rcx*8], rax
+    inc ecx
+    jmp .orig_shift
+.orig_clear:
+    mov ecx, LEGACY_MAX_TRACKS - LEGACY_TRACKS
+.orig_clear_loop:
+    cmp ecx, MAX_TRACKS
+    jge .orig_next
+    mov qword [r8+rcx*8], 0
+    inc ecx
+    jmp .orig_clear_loop
+.orig_next:
+    inc r11d
+    jmp .orig_arrays
+.orig_done:
+    lea rdx, [rel g_meta_buf]
+    mov dword [rdx+4], 2
+    jmp .apply
+.read_fail:
+    mov rcx, [rsp+0x40]
+    call [__imp_CloseHandle]
+    jmp .invalid
 .invalid:
     ; 只清零实际读入的脏数据，未触碰的 BSS 页保持为零
     mov ecx, [rsp+0x48]
@@ -184,7 +264,7 @@ metadata_save:
     sub rsp, 0x68
     lea rax, [rel g_meta_buf]
     mov dword [rax], 0x4154454D
-    mov dword [rax+4], 1
+    mov dword [rax+4], 2
     mov dword [rax+8], 0
     mov dword [rax+12], 0
     call metadata_build_path
@@ -193,5 +273,39 @@ metadata_save:
     mov r8d, META_TOTAL_BYTES
     call write_file_atomic
     add rsp, 0x68
+    ret
+
+; 清空导入曲目槽位（TRACK_COUNT..MAX_TRACKS-1）的元数据记录并持久化
+; 修复 R1/F-06：清空媒体库后不残留旧标题/艺术家/专辑/封面路径与原指针缓存
+metadata_clear_imported:
+    push rdi
+    sub rsp, 0x30
+    mov eax, TRACK_COUNT
+    imul eax, eax, META_RECORD_BYTES
+    lea rdi, [rel g_meta_buf]
+    add rdi, META_HEADER_BYTES
+    add rdi, rax
+    mov ecx, MAX_TRACKS - TRACK_COUNT
+    imul ecx, ecx, META_RECORD_BYTES
+    shr ecx, 3
+    xor eax, eax
+    cld
+    rep stosq
+    mov ecx, TRACK_COUNT
+.orig_loop:
+    cmp ecx, MAX_TRACKS
+    jge .save
+    lea r8, [rel g_meta_orig_title]
+    mov qword [r8+rcx*8], 0
+    lea r8, [rel g_meta_orig_artist]
+    mov qword [r8+rcx*8], 0
+    lea r8, [rel g_meta_orig_album]
+    mov qword [r8+rcx*8], 0
+    inc ecx
+    jmp .orig_loop
+.save:
+    call metadata_save
+    add rsp, 0x30
+    pop rdi
     ret
 

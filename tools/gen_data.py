@@ -26,7 +26,7 @@ LABELS = {
     "s_playlists_heading": "歌单",
     "s_new_playlist": "新建歌单",
     "s_playlist_name_fmt": "我的歌单 %d",
-    "s_playlist_full": "最多创建 4 个歌单（当前版本）",
+    "s_playlist_full": "最多创建 8 个歌单（当前版本）",
     "s_playlists_file": "playlists.dat",
     "s_settings_file": "settings.dat",
     "s_history_file": "history.dat",
@@ -75,7 +75,7 @@ LABELS = {
     "s_set_about_tagline": "纯 NASM x64 · Win32 原生播放器",
     "s_set_about_engine": "音频引擎 BASS",
     "s_set_about_font": "界面字体 HarmonyOS Sans SC",
-    "s_set_about_version": "版本 2.2",
+    "s_set_about_version": "版本 2.3",
     "s_set_about_note": "离线可用 · 本地音乐",
     "s_set_saved": "设置会自动保存",
     "s_set_shortcut_space": "空格",
@@ -122,6 +122,8 @@ LABELS = {
     "s_video": "视频",
     "s_font_harmony": "HarmonyOS Sans SC",
     "s_font_icons": "Segoe Fluent Icons",
+    "s_font_icons_mdl2": "Segoe MDL2 Assets",
+    "s_path_too_long": "路径过长，无法保存（最多 259 个字符）",
     "s_font_file_regular": "assets\\fonts\\HarmonyOS_Sans_SC_Regular.ttf",
     "s_font_file_medium": "assets\\fonts\\HarmonyOS_Sans_SC_Medium.ttf",
     "s_font_file_bold": "assets\\fonts\\HarmonyOS_Sans_SC_Bold.ttf",
@@ -137,7 +139,7 @@ LABELS = {
     "s_open_title": "导入音频文件（可多选）",
     "s_folder_title": "选择要导入的文件夹",
     "s_import_error": "无法播放这个音频文件",
-    "s_library_full": "媒体库已满，最多导入 32 个文件",
+    "s_library_full": "媒体库已满，最多导入 256 个文件",
     "s_count_fmt": "%d 首",
     "s_num_fmt": "%d",
     "s_bass_dll": "bass.dll",
@@ -194,6 +196,8 @@ LABELS = {
     "s_queue_empty": "播放队列为空",
     "s_info_path": "文件路径",
     "s_no_tracks": "这里还没有歌曲",
+    "s_pb_idle": "未在播放",
+    "s_empty": "",
     "s_dialog_save": "保存",
     "s_dialog_apply": "应用",
     "s_dialog_cancel": "取消",
@@ -279,7 +283,6 @@ LABELS = {
     "s_empty_import_file": "导入文件",
     "s_empty_import_folder": "导入文件夹",
     "s_empty_import_hint": "导入本地音频开始播放",
-    "s_demo_badge": "演示",
     "s_set_font_size": "字号",
     "s_set_density": "密度",
     "s_font_short_90": "90",
@@ -407,66 +410,10 @@ def main():
         emit_strings(out, f"s_idx_{i}", str(i))
     out.append("")
 
-    fav_positions = [i for i, tid in enumerate(ORDER) if tid in FAV]
-    c_offsets = [0, 0, 0]
-    for idx, tid in enumerate(ORDER):
-        t = TRACKS[tid]
-        emit_strings(out, f"s_title_{idx}", t["title"])
-        emit_strings(out, f"s_artist_{idx}", t["artist"])
-        emit_strings(out, f"s_album_{idx}", t["album"])
-        emit_strings(out, f"s_format_{idx}", t["format"])
-        lyrics = t.get("lyrics") or []
-        for j, line in enumerate(lyrics):
-            emit_strings(out, f"s_lyr_{idx}_{j}", line["text"])
-        for j in range(max(0, 10 - len(lyrics))):
-            emit_strings(out, f"s_lyr_pad_{idx}_{j}", "")
-        out.append("")
-    out.append("; 歌词数组：每项 16 字节 (tenths:dd, pad:dd, text:q)")
-
-    for idx, tid in enumerate(ORDER):
-        t = TRACKS[tid]
-        lyrics = t.get("lyrics") or []
-        out.append(f"lyrics_{idx}:")
-        for j, line in enumerate(lyrics):
-            tenths = int(round(float(line["t"]) * 10))
-            out.append(f"    dd {tenths}")
-            out.append("    dd 0")
-            out.append(f"    dq s_lyr_{idx}_{j}")
-        out.append("")
-        out.append(f"lyrics_{idx}_count equ {len(lyrics)}")
-        out.append("")
-
-    out.append("; 曲目结构 72 字节：")
-    out.append("; 0 title, 8 artist, 16 album, 24 format, 32 duration, 36 lyric_count,")
-    out.append("; 40 lyrics, 48 base_color, 52 high_color, 56 dark_color, 60 favorite, 64 file_path")
-    out.append("tracks:")
-    for idx, tid in enumerate(ORDER):
-        t = TRACKS[tid]
-        accents = t.get("accent") or ["#0A59F7", "#0A59F7", "#0A59F7"]
-        base = colorref_from_hex(accents[1])
-        high = colorref_from_hex(accents[2])
-        dark = colorref_from_hex(accents[0])
-        fav = 1 if idx in fav_positions else 0
-        out.append("    dq s_title_%d, s_artist_%d, s_album_%d, s_format_%d" % (idx, idx, idx, idx))
-        out.append("    dd %d, %d" % (int(t["duration"]), len(t.get("lyrics") or [])))
-        out.append("    dq lyrics_%d" % idx)
-        out.append("    dd 0x%08X, 0x%08X, 0x%08X" % (base, high, dark))
-        out.append("    db %d, 0, 0, 0" % fav)
-        out.append("    dq 0")
-    out.append("")
-    out.append("; 播放历史初始顺序（dd 为 ORDER 中的曲目索引）")
-    history_ids = ["t1", "t10", "t2", "t4", "t6", "t8"]
-    emit_view(out, "base_history", history_ids)
-    out.append("")
-    out.append("TRACK_COUNT equ 12")
+    # 无内置演示曲目：不再生成 s_title_*/s_artist_*/s_album_*/s_format_*/s_lyr_*、
+    # lyrics_* 数组、tracks 表与 base_history。
+    out.append("TRACK_COUNT equ 0")
     out.append("TRACK_SIZE equ 72")
-    out.append("INITIAL_TRACK equ 3")
-    out.append("INITIAL_POS_TENTHS equ 524")
-    out.append("INITIAL_TRACK_DURATION equ 227")
-    out.append("")
-    out.append("; 初始列表顺序与当前界面是一致的；后续可按导航切换")
-    for idx in range(12):
-        pass
     target = os.path.join(HERE, "..", "src", "data.inc")
     with open(target, "w", encoding="utf-8") as f:
         f.write("\n".join(out) + "\n")

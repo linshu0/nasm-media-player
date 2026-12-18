@@ -10,6 +10,8 @@ BASS_TAG_MF        equ 13
 BASS_TAG_RIFF_INFO equ 0x100
 CP_ACP             equ 0
 CP_UTF8            equ 65001
+; 修复 F-19：标签文本显示字段容量集中定义（260 字符含终止符；路径缓冲另有 520 字符常量）
+TAG_TEXT_MAX_CHARS equ 260
 
 section .data
 tag_key_title  db 'TITLE', 0
@@ -60,11 +62,11 @@ tag_mb_to_wide:
     add rsp, 0x38
     ret
 
-; ecx=codepage, rdx=源, r8d=源字节数, r9=目标（最多 259 个字符）
+; ecx=codepage, rdx=源, r8d=源字节数, r9=目标（最多 TAG_TEXT_MAX_CHARS-1 个字符）
 tag_mb_to_wide_len:
     sub rsp, 0x38
     mov [rsp+0x20], r9
-    mov qword [rsp+0x28], 260
+    mov qword [rsp+0x28], TAG_TEXT_MAX_CHARS
     mov r9d, r8d
     mov r8, rdx
     xor edx, edx
@@ -72,12 +74,12 @@ tag_mb_to_wide_len:
     mov rdx, [rsp+0x20]
     test eax, eax
     jle .zero
-    cmp eax, 260
+    cmp eax, TAG_TEXT_MAX_CHARS
     jge .last
     mov word [rdx+rax*2], 0
     jmp .done
 .last:
-    mov word [rdx+259*2], 0
+    mov word [rdx+(TAG_TEXT_MAX_CHARS-1)*2], 0
     jmp .done
 .zero:
     mov word [rdx], 0
@@ -179,7 +181,7 @@ tag_fixed_ansi:
     lea rdx, [rsp+0x20]
     mov r8, [rsp+0x40]
     mov ecx, CP_ACP
-    mov r9d, 260
+    mov r9d, TAG_TEXT_MAX_CHARS
     call tag_mb_to_wide
     add rsp, 0x58
     ret
@@ -303,7 +305,7 @@ tag_parse_list:
     cmp byte [rdx], 0
     je .next_value
     mov ecx, [rsp+0x40]
-    mov r9d, 260
+    mov r9d, TAG_TEXT_MAX_CHARS
     call tag_mb_to_wide
     jmp .next_value
 .no_eq:

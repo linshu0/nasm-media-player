@@ -40,8 +40,8 @@ lyrics_raw_for_index:
     add rax, rdx
     ret
 
-; lyrics.dat v2：16 字节头 + MAX_TRACKS 条 4096 字节记录；
-; 兼容读取 v1（每条 8192 字节）并迁移到新布局，不预清零整块缓冲
+; lyrics.dat v3：16 字节头 + MAX_TRACKS 条 4096 字节记录；
+; 兼容读取 v2（44 条 × 4096）与 v1（44 条 × 8192）并迁移到 0 基布局，不预清零整块缓冲
 lyrics_load:
     push rdi
     push rsi
@@ -67,6 +67,8 @@ lyrics_load:
     lea r9, [rsp+0x48]
     mov qword [rsp+0x20], 0
     call [__imp_ReadFile]
+    test eax, eax
+    jz .close_invalid
     cmp dword [rsp+0x48], 16
     jb .close_invalid
     lea rdx, [rel g_lyrics_buf]
@@ -75,9 +77,11 @@ lyrics_load:
     mov eax, [rdx+4]
     cmp eax, 2
     je .read_v2
+    cmp eax, 3
+    je .read_v3
     cmp eax, 1
     jne .close_invalid
-    ; v1 -> v2：逐条读取旧 8192 字节记录，截断复制前 4096 字节
+    ; v1 -> v3：顺序读取旧 44 条 8192 字节记录，跳过前 12 条，其余截断写入新 0..31 槽
     mov ecx, 0x40
     mov edx, LYRIC_RAW_BYTES_OLD
     call [__imp_GlobalAlloc]
@@ -87,7 +91,7 @@ lyrics_load:
     mov dword [rsp+0x50], 0
 .v1_loop:
     mov eax, [rsp+0x50]
-    cmp eax, MAX_TRACKS
+    cmp eax, LEGACY_MAX_TRACKS
     jge .v1_done
     mov dword [rsp+0x48], 0
     mov rcx, [rsp+0x40]
@@ -96,14 +100,21 @@ lyrics_load:
     lea r9, [rsp+0x48]
     mov qword [rsp+0x20], 0
     call [__imp_ReadFile]
+    test eax, eax
+    jz .v1_read_fail
     mov ecx, [rsp+0x48]
     test ecx, ecx
     jz .v1_next
+    cmp ecx, LYRIC_RAW_BYTES_OLD
+    jb .v1_read_fail
+    mov eax, [rsp+0x50]
+    cmp eax, LEGACY_TRACKS
+    jb .v1_next
+    sub eax, LEGACY_TRACKS
     cmp ecx, LYRIC_RAW_BYTES
     jbe .v1_len_ok
     mov ecx, LYRIC_RAW_BYTES
 .v1_len_ok:
-    mov eax, [rsp+0x50]
     imul eax, eax, LYRIC_RAW_BYTES
     lea rdi, [rel g_lyrics_buf]
     add rdi, 16
@@ -120,8 +131,15 @@ lyrics_load:
     mov rcx, [rsp+0x38]
     call [__imp_GlobalFree]
     mov qword [rsp+0x38], 0
+    ; 清零 32..MAX_TRACKS-1 槽并写回版本 3
+    lea rdi, [rel g_lyrics_buf]
+    add rdi, 16 + (LEGACY_MAX_TRACKS - LEGACY_TRACKS)*LYRIC_RAW_BYTES
+    mov ecx, (MAX_TRACKS - (LEGACY_MAX_TRACKS - LEGACY_TRACKS))*LYRIC_RAW_BYTES/8
+    xor eax, eax
+    cld
+    rep stosq
     lea rax, [rel g_lyrics_buf]
-    mov dword [rax+4], 2
+    mov dword [rax+4], 3
     jmp .done
 .read_v2:
     mov dword [rsp+0x48], 0
@@ -132,17 +150,72 @@ lyrics_load:
     lea r9, [rsp+0x48]
     mov qword [rsp+0x20], 0
     call [__imp_ReadFile]
+    test eax, eax
+    jz .close_invalid
     mov rcx, [rsp+0x40]
     call [__imp_CloseHandle]
-    jmp .done
-.close_invalid:
+    ; 修复 F-22：v2 必须覆盖 44×4096 字节记录区
+    cmp dword [rsp+0x48], LEGACY_MAX_TRACKS*LYRIC_RAW_BYTES
+    jb .invalid_closed
+    ; v2 -> v3：旧 44 条记录中导入曲目位于 12..43，前移到 0..31，尾部清零
+    lea rsi, [rel g_lyrics_buf]
+    add rsi, 16 + LEGACY_TRACKS*LYRIC_RAW_BYTES
     lea rdi, [rel g_lyrics_buf]
+    add rdi, 16
+    xor r8d, r8d
+.v2_copy:
+    cmp r8d, LEGACY_MAX_TRACKS - LEGACY_TRACKS
+    jge .v2_copy_done
+    mov ecx, LYRIC_RAW_BYTES/8
+    cld
+    rep movsq
+    inc r8d
+    jmp .v2_copy
+.v2_copy_done:
+    lea rdi, [rel g_lyrics_buf]
+    add rdi, 16 + (LEGACY_MAX_TRACKS - LEGACY_TRACKS)*LYRIC_RAW_BYTES
+    mov ecx, (MAX_TRACKS - (LEGACY_MAX_TRACKS - LEGACY_TRACKS))*LYRIC_RAW_BYTES/8
     xor eax, eax
-    mov ecx, 2
     cld
     rep stosq
+    lea rax, [rel g_lyrics_buf]
+    mov dword [rax+4], 3
+    jmp .done
+.read_v3:
+    mov dword [rsp+0x48], 0
+    mov rcx, [rsp+0x40]
+    lea rdx, [rel g_lyrics_buf]
+    add rdx, 16
+    mov r8d, LYRIC_TOTAL_BYTES-16
+    lea r9, [rsp+0x48]
+    mov qword [rsp+0x20], 0
+    call [__imp_ReadFile]
+    test eax, eax
+    jz .close_invalid
     mov rcx, [rsp+0x40]
     call [__imp_CloseHandle]
+    ; 修复 F-22：v3 必须覆盖完整 256×4096 字节记录区
+    cmp dword [rsp+0x48], LYRIC_TOTAL_BYTES-16
+    jb .invalid_closed
+    jmp .done
+.v1_read_fail:
+    mov rcx, [rsp+0x38]
+    test rcx, rcx
+    jz .v1_rf_close
+    call [__imp_GlobalFree]
+    mov qword [rsp+0x38], 0
+.v1_rf_close:
+.close_invalid:
+    mov rcx, [rsp+0x40]
+    call [__imp_CloseHandle]
+    jmp .clear_invalid_buf
+.invalid_closed:
+.clear_invalid_buf:
+    lea rdi, [rel g_lyrics_buf]
+    xor eax, eax
+    mov ecx, LYRIC_TOTAL_BYTES/8
+    cld
+    rep stosq
 .done:
     mov dword [rel g_lrc_loaded], -1
     mov dword [rel g_lrc_dirty], 1
@@ -155,7 +228,7 @@ lyrics_save:
     sub rsp, 0x68
     lea rax, [rel g_lyrics_buf]
     mov dword [rax], 0x4352594C
-    mov dword [rax+4], 2
+    mov dword [rax+4], 3
     mov dword [rax+8], 0
     mov dword [rax+12], 0
     call lyrics_build_path
@@ -164,6 +237,28 @@ lyrics_save:
     mov r8d, LYRIC_TOTAL_BYTES
     call write_file_atomic
     add rsp, 0x68
+    ret
+
+; 清空导入曲目槽位的原始歌词记录并持久化（修复 R1/F-06）
+lyrics_clear_imported:
+    push rdi
+    sub rsp, 0x30
+    mov eax, TRACK_COUNT
+    imul eax, eax, LYRIC_RAW_BYTES
+    lea rdi, [rel g_lyrics_buf]
+    add rdi, 16
+    add rdi, rax
+    mov ecx, MAX_TRACKS - TRACK_COUNT
+    imul ecx, ecx, LYRIC_RAW_BYTES
+    shr ecx, 3
+    xor eax, eax
+    cld
+    rep stosq
+    mov dword [rel g_lrc_loaded], -1
+    mov dword [rel g_lrc_dirty], 1
+    call lyrics_save
+    add rsp, 0x30
+    pop rdi
     ret
 
 ; 解析 [mm:ss.xx] 时间标签内容，rcx=内容起点，rdx=内容终点

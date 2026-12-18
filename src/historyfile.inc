@@ -22,7 +22,7 @@ history_save_file:
     sub rsp, 0x68
     lea rdx, [rel g_history_buf]
     mov dword [rdx], 0x54534948
-    mov dword [rdx+4], 1
+    mov dword [rdx+4], 2
     mov ecx, [rel g_history_count]
     mov [rdx+8], ecx
     xor eax, eax
@@ -68,6 +68,8 @@ history_load_file:
     lea r9, [rsp+0x48]
     mov qword [rsp+0x20], 0
     call [__imp_ReadFile]
+    test eax, eax
+    jz .read_fail
     mov rcx, [rsp+0x40]
     call [__imp_CloseHandle]
     cmp dword [rsp+0x48], 12
@@ -75,8 +77,13 @@ history_load_file:
     lea rdx, [rel g_history_buf]
     cmp dword [rdx], 0x54534948
     jne .not_found
-    cmp dword [rdx+4], 1
+    mov eax, [rdx+4]
+    cmp eax, 2
+    je .ver_ok
+    cmp eax, 1
     jne .not_found
+.ver_ok:
+    mov [rsp+0x50], eax
     mov eax, [rsp+0x48]
     sub eax, 12
     shr eax, 2
@@ -85,10 +92,12 @@ history_load_file:
     jbe .count_ok
     mov ecx, 64
 .count_ok:
-    cmp ecx, eax
-    jbe .capacity_ok
-    mov ecx, eax
-.capacity_ok:
+    ; 修复 F-22：校验实际字节数覆盖 12 + count×4，拒绝截断文件
+    mov eax, ecx
+    shl eax, 2
+    add eax, 12
+    cmp [rsp+0x48], eax
+    jb .not_found
     xor r8d, r8d
     xor r9d, r9d
     lea r10, [rel g_history_order]
@@ -97,6 +106,13 @@ history_load_file:
     cmp r9d, ecx
     jge .loaded
     mov eax, [rdx+r9*4]
+    ; v1 旧文件含 12 首演示曲目偏移
+    cmp dword [rsp+0x50], 1
+    jne .mig_done
+    cmp eax, LEGACY_TRACKS
+    jb .skip
+    sub eax, LEGACY_TRACKS
+.mig_done:
     cmp eax, [rel g_track_count]
     jae .skip
     mov [r10+r8*4], eax
@@ -109,6 +125,9 @@ history_load_file:
     mov eax, 1
     add rsp, 0x68
     ret
+.read_fail:
+    mov rcx, [rsp+0x40]
+    call [__imp_CloseHandle]
 .not_found:
     xor eax, eax
     add rsp, 0x68

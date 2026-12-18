@@ -164,6 +164,31 @@ search_char:
     jl .done
     cmp ecx, 127
     je .done
+    ; 修复 F-10/F-07：保证搜索框始终是合法 UTF-16，不写入孤立代理项
+    cmp ecx, 0xD800
+    jb .char_regular
+    cmp ecx, 0xDBFF
+    jbe .char_high
+    cmp ecx, 0xDFFF
+    jbe .char_low
+    jmp .char_regular
+.char_high:
+    ; 高位代理项需要为低位代理项预留 1 个码元（上限 63）
+    cmp dword [rel g_search_len], 62
+    jge .done
+    jmp .char_regular
+.char_low:
+    ; 低位代理项只有在已存高位代理项时才接受
+    mov eax, [rel g_search_len]
+    test eax, eax
+    jz .done
+    lea rdx, [rel g_search_text]
+    movzx eax, word [rdx+rax*2-2]
+    cmp eax, 0xD800
+    jb .done
+    cmp eax, 0xDBFF
+    ja .done
+.char_regular:
     cmp dword [rel g_search_len], 63
     jge .done
     mov eax, [rel g_search_len]
@@ -179,8 +204,23 @@ search_char:
     test eax, eax
     jz .done
     dec eax
-    mov [rel g_search_len], eax
     lea rdx, [rel g_search_text]
+    ; 修复 R5/F-07：若删掉的是低位代理项且前一位是高位代理项，一次删除两个码元
+    movzx ecx, word [rdx+rax*2]
+    cmp ecx, 0xDC00
+    jb .bs_cut
+    cmp ecx, 0xDFFF
+    ja .bs_cut
+    test eax, eax
+    jz .bs_cut
+    movzx ecx, word [rdx+rax*2-2]
+    cmp ecx, 0xD800
+    jb .bs_cut
+    cmp ecx, 0xDBFF
+    ja .bs_cut
+    dec eax
+.bs_cut:
+    mov [rel g_search_len], eax
     mov word [rdx+rax*2], 0
     call search_refresh
     jmp .done
@@ -206,48 +246,62 @@ search_char:
     add rsp, 0x28
     ret
 
-; rcx=haystack, rdx=needle；返回 eax=1 表示包含（ASCII 不区分大小写）
+; rcx=haystack, rdx=needle；返回 eax=1 表示包含
+; 修复 F-11/F-07：改用 CompareStringOrdinal(TRUE) 做 Unicode 序数不区分大小写匹配
 wcs_contains_ci:
-    mov r8, rcx
-.outer:
-    mov r9, r8
-    mov r10, rdx
-.inner:
-    movzx eax, word [r10]
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 0x40
+    mov rbx, rcx
+    mov rsi, rdx
+    xor edi, edi
+.nlen:
+    movzx eax, word [rsi+rdi*2]
     test eax, eax
+    jz .nlen_done
+    inc edi
+    jmp .nlen
+.nlen_done:
+    test edi, edi
     jz .found
-    mov r11d, eax
-    movzx eax, word [r9]
+    xor ecx, ecx
+.hlen:
+    movzx eax, word [rbx+rcx*2]
     test eax, eax
-    jz .next_start
-    cmp r11d, 0x41
-    jb .needle_case_ok
-    cmp r11d, 0x5A
-    ja .needle_case_ok
-    add r11d, 0x20
-.needle_case_ok:
-    cmp eax, 0x41
-    jb .hay_case_ok
-    cmp eax, 0x5A
-    ja .hay_case_ok
-    add eax, 0x20
-.hay_case_ok:
-    cmp eax, r11d
-    jne .next_start
-    add r9, 2
-    add r10, 2
-    jmp .inner
-.next_start:
-    movzx eax, word [r8]
-    test eax, eax
-    jz .not_found
-    add r8, 2
-    jmp .outer
+    jz .hlen_done
+    inc ecx
+    jmp .hlen
+.hlen_done:
+    cmp ecx, edi
+    jb .not_found
+    sub ecx, edi
+    mov [rsp+0x30], ecx
+    mov dword [rsp+0x34], 0
+.loop:
+    mov eax, [rsp+0x34]
+    cmp eax, [rsp+0x30]
+    ja .not_found
+    lea rcx, [rbx+rax*2]
+    mov edx, edi
+    mov r8, rsi
+    mov r9d, edi
+    mov qword [rsp+0x20], 1
+    call [__imp_CompareStringOrdinal]
+    cmp eax, 2
+    je .found
+    inc dword [rsp+0x34]
+    jmp .loop
 .found:
     mov eax, 1
-    ret
+    jmp .ret
 .not_found:
     xor eax, eax
+.ret:
+    add rsp, 0x40
+    pop rdi
+    pop rsi
+    pop rbx
     ret
 
 ; rcx=track pointer；搜索标题/艺术家/专辑
@@ -351,6 +405,35 @@ search_paste:
     test eax, eax
     jz .finish
     add r8, 2
+    ; 修复 F-10/F-07：代理对必须成对粘贴，缓冲区上限处不切开代理对
+    cmp eax, 0xD800
+    jb .paste_regular
+    cmp eax, 0xDBFF
+    jbe .paste_high
+    cmp eax, 0xDFFF
+    jbe .paste_loop
+    jmp .paste_regular
+.paste_high:
+    movzx r9d, word [r8]
+    test r9d, r9d
+    jz .paste_loop
+    cmp r9d, 0xDC00
+    jb .paste_loop
+    cmp r9d, 0xDFFF
+    ja .paste_loop
+    mov ecx, [rel g_search_len]
+    cmp ecx, 62
+    jae .finish
+    lea rdx, [rel g_search_text]
+    mov [rdx+rcx*2], ax
+    mov [rdx+rcx*2+2], r9w
+    add ecx, 2
+    mov [rel g_search_len], ecx
+    mov word [rdx+rcx*2], 0
+    mov dword [rsp+0x24], 1
+    add r8, 2
+    jmp .paste_loop
+.paste_regular:
     cmp eax, 32
     jb .paste_loop
     cmp eax, 127
@@ -434,6 +517,8 @@ search_history_load:
     lea r9, [rsp+0x48]
     mov qword [rsp+0x20], 0
     call [__imp_ReadFile]
+    test eax, eax
+    jz .read_fail
     mov rcx, [rsp+0x40]
     call [__imp_CloseHandle]
     cmp dword [rsp+0x48], 16
@@ -448,6 +533,12 @@ search_history_load:
     jbe .count_ok
     mov ecx, SEARCH_HISTORY_MAX
 .count_ok:
+    ; 修复 F-22：校验实际字节数覆盖 header + count×128，拒绝截断文件
+    mov edx, ecx
+    shl edx, 7
+    add edx, 16
+    cmp [rsp+0x48], edx
+    jb .reset
     mov [rax+8], ecx
     xor edx, edx
 .sanitize_loop:
@@ -468,6 +559,10 @@ search_history_load:
 .done:
     add rsp, 0x68
     ret
+.read_fail:
+    mov rcx, [rsp+0x40]
+    call [__imp_CloseHandle]
+    jmp .reset
 
 search_history_save:
     sub rsp, 0x28

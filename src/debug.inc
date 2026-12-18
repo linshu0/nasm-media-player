@@ -231,6 +231,11 @@ debug_dump_state:
     lea r9, [rsp+0x48]
     mov qword [rsp+0x20], 0
     call [__imp_WriteFile]
+    test eax, eax
+    jz .close_state
+    mov eax, [rsp+0x48]
+    cmp eax, 2560
+.close_state:
     mov rcx, [rsp+0x40]
     call [__imp_CloseHandle]
 .done:
