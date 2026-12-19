@@ -2,7 +2,7 @@
 
 一个使用 **NASM x64 汇编** 编写的 Windows 原生界面本地音乐播放器，适合技术学习、汇编/Win32 实践和个人本地曲库使用。项目是 AI 生成代码的实验性作品（详见 [AI 项目声明](AI_DISCLOSURE.md)），**不是成熟的正式发行版**，请先阅读[已知问题与限制](docs/KNOWN_ISSUES.md)。
 
-本仓库是 **2026-12-19 维护快照（r4）对应的公开源码形态**。它不包含未经许可可再分发的第三方二进制；可运行便携包由维护者在确认第三方许可后通过 Releases 提供。`dist/`、`build/` 和本地数据文件不会提交到 Git。
+本仓库是 **2026-12-19 维护快照（r4，发布为 v2.4）对应的公开源码形态**。源码仓库不包含第三方二进制；可运行包（含 BASS 解码器与字体）已发布在 [GitHub Releases](https://github.com/linshu0/nasm-media-player/releases/tag/v2.4)，第三方组件许可与获取要求见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。`dist/`、`build/` 和本地数据文件不会提交到 Git。
 
 ## 功能概览
 
@@ -13,7 +13,7 @@
 - 设置：主题、字号四档、窗口密度/布局、设置搜索、热键、关闭到托盘等。
 - 兼容性：Win10 22H2/11 x64 的系统 API 导入基线；Win10 图标字体 Fluent → MDL2 回退；较新 DPI API 运行时解析并带旧回退。
 
-## 最新变更（相对公开的 v2.3 源码快照）
+## 最新变更：v2.4（相对 v2.3）
 
 ### 缺陷修复与稳定性
 
@@ -43,7 +43,7 @@
 
 ## 获取可运行版本
 
-[GitHub Releases](https://github.com/linshu0/nasm-media-player/releases) 中已有 v2.2/v2.3 的旧版可运行包；本 r4 源码快照对应的新二进制包在第三方 DLL/字体分发权限确认前不会公开发布。运行包至少需要：
+[GitHub Releases](https://github.com/linshu0/nasm-media-player/releases/tag/v2.4) 提供 v2.4 的精简版、完整版和安装器；旧版 v2.2/v2.3 仍保留在 Releases。运行包至少需要：
 
 - `MediaPlayer.exe`
 - `bass.dll`、`bassflac.dll`、`bass_aac.dll`、`bass_fx.dll`
@@ -99,7 +99,7 @@ build.ps1  可移植构建脚本
 ## 许可与安全边界
 
 - 项目自身源码采用 [MIT License](LICENSE)。
-- BASS/BASS_FX 与 HarmonyOS Sans SC 字体是第三方组件，**不在此仓库**，不由此 MIT 许可授权；请从官方渠道获取并确认分发/商用许可。
+- BASS/BASS_FX 与 HarmonyOS Sans SC 字体是第三方组件，**不在此源码仓库**，不由此 MIT 许可授权；Releases 中的二进制包包含这些组件，下载与再分发请遵守其各自的许可条款，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 - 项目为 AI 生成代码的实验性作品，可能存在未发现缺陷；见 [AI_DISCLOSURE.md](AI_DISCLOSURE.md)。
 - EXE 未签名；未在真实 Windows 10 虚拟机验收，真实音频听感/混合DPI多屏/安装器/SMTC 等仍有未验证项。不要在无备份情况用于唯一数据副本。
 - 报告安全问题请附版本/EXE SHA-256、合成复现数据与最小步骤；不要上传个人媒体或凭据。
