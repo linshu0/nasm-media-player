@@ -4,10 +4,10 @@
 section .bss
 LIBRARY_BUF_BYTES equ 16 + MAX_TRACKS*(1040+4)
 g_import_silent resd 1
-g_library_path  resb 1040
+g_library_path  resb MEDIA_PATH_CAPACITY_CHARS*2
 g_library_buf   resb LIBRARY_BUF_BYTES
-g_batch_path    resb 1040
-g_batch_full_path resb 1040
+g_batch_path    resb MEDIA_PATH_CAPACITY_CHARS*2
+g_batch_full_path resb MEDIA_PATH_CAPACITY_CHARS*2
 
 section .data
 w_bom       dw 0xFEFF
@@ -21,9 +21,15 @@ build_library_path:
     lea rcx, [rel g_library_path]
     lea rdx, [rel g_path_buf]
     call path_copy
+    test eax, eax
+    jz .fail
     lea rcx, [rel g_library_path]
     lea rdx, [rel s_library_file]
     call path_append
+    add rsp, 0x28
+    ret
+.fail:
+    xor eax, eax
     add rsp, 0x28
     ret
 
@@ -32,6 +38,8 @@ save_library:
     push rsi
     sub rsp, 0x48
     call build_library_path
+    test eax, eax
+    jz .save_failed
     lea rax, [rel g_library_buf]
     mov word [rax], 0xFEFF
     lea rax, [rax+2]
@@ -80,6 +88,11 @@ save_library:
     lea rcx, [rel g_library_path]
     lea rdx, [rel g_library_buf]
     call write_file_atomic
+    test eax, eax
+    jnz .saved
+.save_failed:
+    call notify_save_failure
+.saved:
     add rsp, 0x48
     pop rsi
     pop rdi
@@ -88,6 +101,8 @@ save_library:
 load_library:
     sub rsp, 0x68
     call build_library_path
+    test eax, eax
+    jz .done
     lea rcx, [rel g_library_path]
     mov edx, 0x80000000
     mov r8d, 1
@@ -169,6 +184,8 @@ load_library:
     call import_audio_path
 .no_leftover:
     mov dword [rel g_import_silent], 0
+    ; 旧 library.dat 逐条载入也作为一个批次，仅在解析结束后尝试写一次身份册。
+    call identity_runtime_flush
     call save_library
     call queue_sync
     call rebuild_view
@@ -217,6 +234,8 @@ process_import_selection:
     lea rcx, [rel g_batch_path]
     lea rdx, [rel g_open_path]
     call path_copy
+    test eax, eax
+    jz .done
     lea rcx, [rel g_batch_path]
     call [__imp_lstrlenW]
     test eax, eax
@@ -232,6 +251,8 @@ process_import_selection:
     lea rcx, [rel g_batch_path]
     lea rdx, [rel w_backslash]
     call path_append
+    test eax, eax
+    jz .done
 .slash_ok:
     mov dword [rel g_import_silent], 1
 .batch_loop:
@@ -241,11 +262,18 @@ process_import_selection:
     lea rcx, [rel g_batch_full_path]
     lea rdx, [rel g_batch_path]
     call path_copy
+    test eax, eax
+    jz .batch_path_failed
     lea rcx, [rel g_batch_full_path]
     mov rdx, [rsp+0x28]
     call path_append
+    test eax, eax
+    jz .batch_path_failed
     lea rcx, [rel g_batch_full_path]
     call import_audio_path
+    mov r9, [rsp+0x28]
+    jmp .advance_name
+.batch_path_failed:
     mov r9, [rsp+0x28]
 .advance_name:
     mov ax, [r9]
@@ -269,6 +297,8 @@ finish_batch_import:
     sub rsp, 0x38
     mov [rsp+0x20], ecx
     mov dword [rel g_import_silent], 0
+    ; 所有静默导入共用批尾；只在实际有身份变化时执行一次原子写。
+    call identity_runtime_flush
     mov eax, [rel g_track_count]
     cmp eax, [rsp+0x20]
     jle .failed
@@ -293,6 +323,10 @@ finish_batch_import:
 .scrolled:
     call bass_start_current
     call save_library
+    test eax, eax
+    jnz .library_saved
+    call notify_save_failure
+.library_saved:
     call invalidate_window
     jmp .done
 .failed:
@@ -307,6 +341,11 @@ finish_batch_import:
 
 ; rcx, rdx = UTF-16 路径；忽略 / 与 \ 及 ASCII 大小写比较，相等返回 1
 paths_equal_w:
+    ; 防御无效参数：供导入/稳定身份等路径比较调用，不能解引用空指针。
+    test rcx, rcx
+    jz .no
+    test rdx, rdx
+    jz .no
 .loop:
     movzx eax, word [rcx]
     movzx r8d, word [rdx]
@@ -417,6 +456,15 @@ clear_import_library:
     call [__imp_MessageBoxW]
     cmp eax, 6
     jne .done
+    ; 身份册是清库事务的第一段：墓碑化与原子保存成功后才允许动旧曲库。
+    ; 失败时 prepare_clear 已恢复内存前像，g_tracks/library.dat 均保持原状。
+    call identity_runtime_prepare_clear
+    test eax, eax
+    jz .identity_clear_ready
+    call notify_save_failure
+    jmp .done
+.identity_clear_ready:
+    call identity_runtime_clear_slots
     mov eax, [rel g_current]
     cmp eax, TRACK_COUNT
     jl .current_ok
@@ -433,6 +481,9 @@ clear_import_library:
     call cover_dispose
     call playlists_drop_removed_tracks
     call history_init
+    ; 清库已推进 generation；立即把空历史与新代侧存落盘，避免旧代落盘形态
+    ; 在本次清库后继续被当作未消费的清除意图。失败保留 dirty 供退出重试。
+    call history_save_file
     mov eax, [rel g_selected]
     cmp eax, TRACK_COUNT
     jl .selected_ok

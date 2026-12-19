@@ -25,6 +25,7 @@ IMPORT lstrcmpiW
 IMPORT lstrcpynW
 IMPORT CompareStringOrdinal
 IMPORT MultiByteToWideChar
+IMPORT IsDBCSLeadByteEx
 IMPORT LoadLibraryW
 IMPORT FreeLibrary
 IMPORT GetProcAddress
@@ -134,6 +135,7 @@ IMPORT AddFontResourceExW
 IMPORT RemoveFontResourceExW
 IMPORT GetFontResourceInfoW
 IMPORT GetTextFaceW
+IMPORT GetGlyphIndicesW
 IMPORT CreateFontW
 IMPORT DeleteObject
 IMPORT SelectObject
@@ -192,6 +194,8 @@ IMPORT GdipSetSmoothingMode
 IMPORT GdipSetPixelOffsetMode
 IMPORT GdipSetClipHrgn
 IMPORT GdipResetClip
+
+%include "media_text_policy.inc"
 
 ; ---------- Win32 常量 ----------
 TITLEBAR_H      equ 42
@@ -297,6 +301,24 @@ section .data
 s_mutex_fmt:
     dw 'L','o','c','a','l',0x005C,'M','e','d','i','a','P','l','a','y','e','r','_','%','0','8','X',0
 
+%define ICON_GLYPH_MAP_COUNT 36
+; 左列=Fluent/原始码位，右列=MDL2 码位。36 个必需图标逐项审计；
+; 除时钟 E917→E121 外均为语义一致的 identity 映射。首项由运行时更新时钟字串。
+icon_glyph_map:
+    dw 0xE917, 0xE121
+    dw 0xE70D, 0xE70D, 0xE70F, 0xE70F, 0xE710, 0xE710
+    dw 0xE712, 0xE712, 0xE713, 0xE713, 0xE714, 0xE714
+    dw 0xE721, 0xE721, 0xE72B, 0xE72B, 0xE73E, 0xE73E
+    dw 0xE740, 0xE740, 0xE74F, 0xE74F, 0xE767, 0xE767
+    dw 0xE768, 0xE768, 0xE769, 0xE769, 0xE81C, 0xE81C
+    dw 0xE892, 0xE892, 0xE893, 0xE893, 0xE898, 0xE898
+    dw 0xE8A0, 0xE8A0, 0xE8A9, 0xE8A9, 0xE8B1, 0xE8B1
+    dw 0xE8B7, 0xE8B7, 0xE8BB, 0xE8BB, 0xE8CB, 0xE8CB
+    dw 0xE8ED, 0xE8ED, 0xE8EE, 0xE8EE, 0xE8F1, 0xE8F1
+    dw 0xE921, 0xE921, 0xE922, 0xE922, 0xE923, 0xE923
+    dw 0xEA37, 0xEA37, 0xEB51, 0xEB51, 0xEB52, 0xEB52
+    dw 0xEC4F, 0xEC4F, 0xED1E, 0xED1E
+
 section .bss
 
 g_mutex         resq 1
@@ -346,6 +368,11 @@ g_hover_btn     resd 1
 g_hover_row     resd 1
 g_mouse_tracked resd 1
 g_playing       resd 1
+g_timer_interval resd 1
+g_timer_elapsed resd 1
+g_timer_shutdown resd 1
+g_timer_desktop_track resd 1
+g_timer_desktop_pos resd 1
 g_current       resd 1
 g_selected      resd 1
 g_pos_tenths    resd 1
@@ -382,7 +409,7 @@ g_font_icon_20  resq 1
 g_icon_face     resq 1
 g_font_probe_face resw 64
 g_ui_face       resb 128
-g_custom_font_loaded resb 520
+g_custom_font_loaded resb MEDIA_STORED_PATH_CAPACITY_CHARS*2
 
 ; 文本绘制状态
 g_txt_font      resq 1
@@ -417,14 +444,15 @@ g_clr_close_hover resd 1
 g_clr_btn_hover resd 1
 
 ; 路径与临时缓冲
-g_path_buf      resb 1040
-g_font_path     resb 1040
+g_path_buf      resb MEDIA_PATH_CAPACITY_CHARS*2
+g_font_path     resb MEDIA_PATH_CAPACITY_CHARS*2
 g_time_buf      resb 32
 g_hkey          resq 1
 
 ; ---------- 代码 ----------
 section .text
 global Entry
+global g_current
 
 Entry:
     sub rsp, 0x28
@@ -478,6 +506,9 @@ Entry:
     call ensure_single_instance
     test eax, eax
     jz .single_exit
+    ; F-11 阶段2：身份册先于旧 library.dat 初始化；加载/新建失败不阻断旧曲库启动。
+    xor ecx, ecx
+    call identity_runtime_init
     call settings_load
     call load_fonts
     call theme_apply
@@ -542,11 +573,8 @@ Entry:
 %if ENABLE_DESKTOP_LYRICS
     call desktop_lyrics_sync
 %endif
-    mov rcx, [rel g_hwnd]
-    mov edx, 1
-    mov r8d, 200
-    xor r9d, r9d
-    call [__imp_SetTimer]
+    ; F-21：启动状态确定后只做一次调度核算，由唯一 Timer owner 决定启停。
+    call timer_sync
 
 .message_loop:
     lea rcx, [rel g_msg]
@@ -563,14 +591,17 @@ Entry:
     jmp .message_loop
 
 .done:
+    call identity_runtime_tidy
     xor ecx, ecx
     call [__imp_ExitProcess]
 
 .single_exit:
+    call identity_runtime_tidy
     xor ecx, ecx
     call [__imp_ExitProcess]
 
 .fail:
+    call identity_runtime_tidy
     xor ecx, ecx
     lea rdx, [rel s_error_start]
     lea r8, [rel s_app_name]
@@ -932,7 +963,7 @@ init_app_path:
     sub rsp, 0x28
     xor ecx, ecx
     lea rdx, [rel g_path_buf]
-    mov r8d, 520
+    mov r8d, MEDIA_PATH_CAPACITY_CHARS
     call [__imp_GetModuleFileNameW]
     lea rax, [rel g_path_buf]
     lea rdx, [rel g_path_buf]
@@ -959,9 +990,9 @@ init_app_path:
     ret
 
 ; ============================================================
-; 安全路径拼接：目标缓冲区至少 1040 字节（520 个 UTF-16 字符）
+; 安全路径拼接：目标缓冲区至少 MEDIA_PATH_CAPACITY_CHARS 个 UTF-16 字符
 ; ============================================================
-PATH_BUF_CHARS equ 520
+PATH_BUF_CHARS equ MEDIA_PATH_CAPACITY_CHARS
 ; rcx=目标, rdx=源；返回 eax=1 完整复制，0 源为空/超长（目标置空串）
 ; 修复 F-01/F-05/F-23：不再静默截断，调用方可判断失败
 path_copy:
@@ -974,8 +1005,10 @@ path_copy:
     jz .fail_zero
     mov rcx, rdx
     call [__imp_lstrlenW]
+    test eax, eax
+    jz .fail_zero
     cmp eax, PATH_BUF_CHARS-1
-    jae .fail_zero
+    ja .fail_zero
     mov r8d, eax
     inc r8d
     mov rcx, [rsp+0x20]
@@ -1009,7 +1042,7 @@ path_append:
     mov [rsp+0x34], eax
     add eax, [rsp+0x30]
     cmp eax, PATH_BUF_CHARS-1
-    jae .fail
+    ja .fail
     mov rcx, [rsp+0x20]
     mov edx, [rsp+0x30]
     lea rcx, [rcx+rdx*2]
@@ -1094,7 +1127,7 @@ font_try_custom_path:
     jz .fail
     lea rcx, [rel g_custom_font_loaded]
     mov rdx, [rsp+0x20]
-    mov r8d, 260
+    mov r8d, MEDIA_STORED_PATH_CAPACITY_CHARS
     call [__imp_lstrcpynW]
     mov rcx, [rsp+0x20]
     mov dword [rsp+0x30], 128
@@ -1167,10 +1200,10 @@ font_pick_custom:
     call open_font_dialog
     test eax, eax
     jz .done
-    ; 修复 R2/F-07：字体路径持久化字段仅 260 字符，超限时明确拒绝
+    ; 字体路径受既有磁盘字段容量约束，超限时明确拒绝
     lea rcx, [rel g_open_path]
     call [__imp_lstrlenW]
-    cmp eax, 259
+    cmp eax, MEDIA_STORED_PATH_CAPACITY_CHARS-1
     jg .too_long
     lea rcx, [rel g_open_path]
     call font_try_custom_path
@@ -1178,7 +1211,7 @@ font_pick_custom:
     jz .fail
     lea rcx, [rel g_custom_font_path]
     lea rdx, [rel g_open_path]
-    mov r8d, 260
+    mov r8d, MEDIA_STORED_PATH_CAPACITY_CHARS
     call [__imp_lstrcpynW]
     mov dword [rel g_settings_font_mode], 2
     call font_selection_changed
@@ -1205,10 +1238,12 @@ font_pick_custom:
 ; ============================================================
 ; 图标字体探测与回退（修复 F-03/R2 Win10 缺失 Segoe Fluent Icons）
 ; ============================================================
-; rcx=字体族名；返回 eax=1 表示 GDI 实际选中了该字体（非替代字体）
+; rcx=字体族名，edx=映射列（0=Fluent/原始，1=MDL2）；返回 eax=1
+; 仅在 GDI 实际选中该字体且所需 glyph 全部存在时接受。
 icon_face_available:
-    sub rsp, 0xA8
+    sub rsp, 0xC8
     mov [rsp+0x70], rcx
+    mov dword [rsp+0xA4], edx
     mov qword [rsp+0x20], 400
     mov qword [rsp+0x28], 0
     mov qword [rsp+0x30], 0
@@ -1235,11 +1270,15 @@ icon_face_available:
     mov rcx, rax
     mov rdx, [rsp+0x78]
     call [__imp_SelectObject]
+    test rax, rax
+    jz .del_dc_font
+    cmp rax, -1
+    je .del_dc_font
     mov [rsp+0x88], rax
     mov dword [rsp+0x98], 0
     mov rcx, [rsp+0x80]
-    lea rdx, [rel g_font_probe_face]
-    mov r8d, 64
+    mov edx, 64
+    lea r8, [rel g_font_probe_face]
     call [__imp_GetTextFaceW]
     test eax, eax
     jz .restore
@@ -1248,6 +1287,29 @@ icon_face_available:
     call [__imp_lstrcmpiW]
     test eax, eax
     jnz .restore
+    mov dword [rsp+0xA0], 0
+.glyph_loop:
+    mov eax, [rsp+0xA0]
+    cmp eax, ICON_GLYPH_MAP_COUNT
+    jge .glyphs_ok
+    mov ecx, [rsp+0xA4]
+    lea rdx, [rel icon_glyph_map]
+    lea rdx, [rdx+rcx*2]
+    movzx eax, word [rdx+rax*4]
+    mov word [rsp+0x90], ax
+    mov rcx, [rsp+0x80]
+    lea rdx, [rsp+0x90]
+    mov r8d, 1
+    lea r9, [rsp+0x92]
+    mov dword [rsp+0x20], 1
+    call [__imp_GetGlyphIndicesW]
+    cmp eax, 1
+    jne .restore
+    cmp word [rsp+0x92], 0xFFFF
+    je .restore
+    inc dword [rsp+0xA0]
+    jmp .glyph_loop
+.glyphs_ok:
     mov dword [rsp+0x98], 1
 .restore:
     mov rcx, [rsp+0x80]
@@ -1258,21 +1320,34 @@ icon_face_available:
     mov rcx, [rsp+0x78]
     call [__imp_DeleteObject]
     mov eax, [rsp+0x98]
-    add rsp, 0xA8
+    add rsp, 0xC8
     ret
+.del_dc_font:
+    mov rcx, [rsp+0x80]
+    call [__imp_DeleteDC]
 .del_font:
     mov rcx, [rsp+0x78]
     call [__imp_DeleteObject]
 .no:
     xor eax, eax
-    add rsp, 0xA8
+    add rsp, 0xC8
     ret
 
-; 选择可用图标字体：Segoe Fluent Icons (Win11) → Segoe MDL2 Assets (Win10) → 原行为
+; ecx=映射列；表首项即唯一非 identity 的时钟映射。
+icon_map_clock:
+    lea rax, [rel icon_glyph_map]
+    movzx edx, word [rax+rcx*2]
+    mov word [rel s_ico_clock], dx
+    ret
+
+; 选择并验证图标字体：Fluent (Win11) → MDL2 (Win10)；均失败则禁用图标绘制。
 resolve_icon_face:
     sub rsp, 0x28
     mov qword [rel g_icon_face], 0
+    xor ecx, ecx
+    call icon_map_clock
     lea rcx, [rel s_font_icons]
+    xor edx, edx
     call icon_face_available
     test eax, eax
     jz .try_mdl2
@@ -1281,13 +1356,14 @@ resolve_icon_face:
     jmp .done
 .try_mdl2:
     lea rcx, [rel s_font_icons_mdl2]
+    mov edx, 1
     call icon_face_available
     test eax, eax
     jz .done
     lea rax, [rel s_font_icons_mdl2]
     mov [rel g_icon_face], rax
-    ; Segoe MDL2 Assets 缺少 U+E917（clock），改用 U+E121（已验证字形存在）
-    mov word [rel s_ico_clock], 0xE121
+    mov ecx, 1
+    call icon_map_clock
 .done:
     add rsp, 0x28
     ret
@@ -1299,35 +1375,50 @@ load_fonts:
     lea rcx, [rel g_font_path]
     lea rdx, [rel g_path_buf]
     call path_copy
+    test eax, eax
+    jz .skip_regular
     lea rcx, [rel g_font_path]
     lea rdx, [rel s_font_file_regular]
     call path_append
+    test eax, eax
+    jz .skip_regular
     lea rcx, [rel g_font_path]
     mov edx, 0x10
     xor r8d, r8d
     call [__imp_AddFontResourceExW]
+.skip_regular:
     ; 注册 Medium
     lea rcx, [rel g_font_path]
     lea rdx, [rel g_path_buf]
     call path_copy
+    test eax, eax
+    jz .skip_medium
     lea rcx, [rel g_font_path]
     lea rdx, [rel s_font_file_medium]
     call path_append
+    test eax, eax
+    jz .skip_medium
     lea rcx, [rel g_font_path]
     mov edx, 0x10
     xor r8d, r8d
     call [__imp_AddFontResourceExW]
+.skip_medium:
     ; 注册 Bold
     lea rcx, [rel g_font_path]
     lea rdx, [rel g_path_buf]
     call path_copy
+    test eax, eax
+    jz .skip_bold
     lea rcx, [rel g_font_path]
     lea rdx, [rel s_font_file_bold]
     call path_append
+    test eax, eax
+    jz .skip_bold
     lea rcx, [rel g_font_path]
     mov edx, 0x10
     xor r8d, r8d
     call [__imp_AddFontResourceExW]
+.skip_bold:
     call font_apply_face
     ; 创建界面字体
     mov ecx, -12
@@ -1427,6 +1518,11 @@ make_font:
     mov qword [rsp+0x58], CLEARTYPE_QUALITY
     mov qword [rsp+0x60], 0      ; pitch
     test r8d, r8d
+    jz .font_ok
+    cmp qword [rel g_icon_face], 0
+    je .unavailable
+.font_ok:
+    test r8d, r8d
     jnz .no_scale
     mov eax, ecx
     imul eax, [rel g_settings_ui_scale]
@@ -1438,11 +1534,7 @@ make_font:
     lea rax, [rel g_ui_face]
     test r8d, r8d
     jz .face
-    lea rax, [rel s_font_icons]
-    mov rdx, [rel g_icon_face]
-    test rdx, rdx
-    jz .face
-    mov rax, rdx
+    mov rax, [rel g_icon_face]
 .face:
     mov [rsp+0x68], rax
     mov ecx, ecx
@@ -1452,9 +1544,29 @@ make_font:
     call [__imp_CreateFontW]
     add rsp, 0x78
     ret
+.unavailable:
+    xor eax, eax
+    add rsp, 0x78
+    ret
 
 reload_ui_fonts:
     sub rsp, 0x38
+    cmp qword [rel g_mem_dc], 0
+    je .deselected
+    mov ecx, 17                         ; DEFAULT_GUI_FONT：解除绘制 DC 对旧字体的选择
+    call [__imp_GetStockObject]
+    test rax, rax
+    jz .reload_failed
+    mov [rsp+0x20], rax
+    mov rcx, [rel g_mem_dc]
+    mov rdx, rax
+    call [__imp_SelectObject]
+    test rax, rax
+    jz .reload_failed
+    cmp rax, -1
+    je .reload_failed
+.deselected:
+    mov qword [rel g_txt_sel_font], 0
     lea rax, [rel font_slots]
     mov [rsp+0x20], rax
 .delete_loop:
@@ -1466,6 +1578,8 @@ reload_ui_fonts:
     test ecx, ecx
     jz .next
     call [__imp_DeleteObject]
+    test eax, eax
+    jz .reload_failed
     mov rdx, [rsp+0x20]
     mov rax, [rdx]
     mov dword [rax], 0
@@ -1477,6 +1591,7 @@ reload_ui_fonts:
 %if ENABLE_DESKTOP_LYRICS
     call desktop_lyrics_refresh
 %endif
+.reload_failed:
     add rsp, 0x38
     ret
 
@@ -1695,6 +1810,10 @@ fill_rect:
 text_line:
     ; rcx = text, edx = x, r8d = y, r9d = w; style in globals
     sub rsp, 0x58
+    cmp qword [rel g_txt_font], 0
+    je .done
+    cmp qword [rel g_draw_dc], 0
+    je .done
     mov [rsp+0x48], rcx
     mov rax, [rel g_draw_dc]
     mov [rsp+0x28], rax
@@ -1711,6 +1830,10 @@ text_line:
     je .font_ok
     mov rcx, [rsp+0x28]
     call [__imp_SelectObject]
+    test rax, rax
+    jz .done
+    cmp rax, -1
+    je .done
     mov rax, [rel g_txt_font]
     mov [rel g_txt_sel_font], rax
 .font_ok:
@@ -1737,6 +1860,7 @@ text_line:
     mov eax, [rsp+0x20]
     mov [rsp+0x20], eax
     call [__imp_DrawTextW]
+.done:
     add rsp, 0x58
     ret
 
@@ -1989,6 +2113,7 @@ WndProc:
     xor eax, eax
     jmp .ret
 .mousewheel:
+    call layout_update
     call mouse_wheel
     xor eax, eax
     jmp .ret
@@ -2064,13 +2189,10 @@ WndProc:
     xor eax, eax
     jmp .ret
 .timer:
-    cmp r14d, 2
-    je .fade_timer
-    call on_timer
-    xor eax, eax
-    jmp .ret
-.fade_timer:
-    call on_fade_timer
+    cmp r14d, 1
+    jne .timer_ignored
+    call on_timer_tick
+.timer_ignored:
     xor eax, eax
     jmp .ret
 .settingchange:
@@ -2252,9 +2374,7 @@ WndProc:
     xor eax, eax
     jmp .ret
 .destroy:
-    mov rcx, r12
-    mov edx, 1
-    call [__imp_KillTimer]
+    call timer_shutdown
 %if ENABLE_DESKTOP_LYRICS
     call desktop_lyrics_shutdown
 %endif
@@ -2262,8 +2382,10 @@ WndProc:
     call settings_capture_window
     call settings_capture_playback
     call queue_flush_dirty
+    call custom_flush_dirty
     call settings_save
     call history_save_file
+    call identity_runtime_tidy
     call bass_shutdown
     call gdiplus_shutdown
     call tray_shutdown
@@ -2280,6 +2402,11 @@ WndProc:
     mov r9, r15
     call [__imp_DefWindowProcW]
 .ret:
+    ; 所有主线窗口消息都先按实际状态核算调度；无需求或状态未变时不触碰 Timer。
+    ; RBX 已由本过程保存且 timer_sync 遵守 Win64 非易失寄存器约定，用它保留返回值。
+    mov rbx, rax
+    call timer_sync
+    mov rax, rbx
     add rsp, 0x40
     pop r15
     pop r14
@@ -2332,13 +2459,59 @@ layout_update:
     xor edx, edx
     mov ecx, [rel g_row_h]
     div ecx
+    test eax, eax
+    jns .visible_rows_nonnegative
+    xor eax, eax
+.visible_rows_nonnegative:
     mov [rel g_visible_rows], eax
+
+    ; 所有列表消费者共享同一组容量边界；只保留可映射到有效曲目的前缀。
     mov ecx, [rel g_view_count]
+    test ecx, ecx
+    jns .view_count_nonnegative
+    xor ecx, ecx
+.view_count_nonnegative:
+    cmp ecx, MAX_TRACKS
+    jbe .view_count_capped
+    mov ecx, MAX_TRACKS
+.view_count_capped:
+    mov r8d, [rel g_track_count]
+    test r8d, r8d
+    jns .track_count_nonnegative
+    xor r8d, r8d
+.track_count_nonnegative:
+    cmp r8d, MAX_TRACKS
+    jbe .track_count_capped
+    mov r8d, MAX_TRACKS
+.track_count_capped:
+    xor r9d, r9d
+    lea r10, [rel g_view_order]
+.validate_view_order:
+    cmp r9d, ecx
+    jge .view_order_valid
+    mov edx, [r10+r9*4]
+    cmp edx, r8d
+    jae .invalid_view_order
+    inc r9d
+    jmp .validate_view_order
+.invalid_view_order:
+    mov ecx, r9d
+.view_order_valid:
+    mov [rel g_view_count], ecx
+    mov r9d, [rel g_visible_rows]
+    test r9d, r9d
+    jle .max_scroll_zero
     sub ecx, eax
     jns .max_scroll_ok
+.max_scroll_zero:
     xor ecx, ecx
 .max_scroll_ok:
     mov eax, [rel g_scroll_top]
+    test eax, eax
+    jns .scroll_nonnegative
+    xor eax, eax
+    mov [rel g_scroll_top], eax
+.scroll_nonnegative:
     cmp eax, ecx
     jle .scroll_ok
     mov [rel g_scroll_top], ecx
@@ -2728,13 +2901,20 @@ mouse_move:
     xor edx, edx
     mov r8d, [rel g_row_h]
     div r8d
-    cmp eax, [rel g_visible_rows]
-    jge .hover_done
-    add eax, [rel g_scroll_top]
-    cmp eax, [rel g_view_count]
-    jge .hover_done
-    lea rdx, [rel g_view_order]
-    mov eax, [rdx+rax*4]
+    mov r9d, [rel g_visible_rows]
+    test r9d, r9d
+    jle .hover_done
+    cmp eax, r9d
+    jae .hover_done
+    mov edx, [rel g_scroll_top]
+    test edx, edx
+    js .hover_done
+    add eax, edx
+    jc .hover_done
+    mov ecx, eax
+    call view_index_to_track
+    test eax, eax
+    js .hover_done
     mov [rsp+0x2C], eax
 .hover_done:
     mov eax, [rsp+0x28]
@@ -3356,13 +3536,20 @@ left_click:
     xor edx, edx
     mov r8d, [rel g_row_h]
     div r8d
-    cmp eax, [rel g_visible_rows]
-    jge .done
-    add eax, [rel g_scroll_top]
-    cmp eax, [rel g_view_count]
-    jge .done
-    lea rdx, [rel g_view_order]
-    mov eax, [rdx+rax*4]
+    mov r9d, [rel g_visible_rows]
+    test r9d, r9d
+    jle .done
+    cmp eax, r9d
+    jae .done
+    mov edx, [rel g_scroll_top]
+    test edx, edx
+    js .done
+    add eax, edx
+    jc .done
+    mov ecx, eax
+    call view_index_to_track
+    test eax, eax
+    js .done
     mov [rsp+0x28], eax
     mov edx, [rel g_col_heart_x]
     mov eax, [rsp+0x20]
@@ -3660,13 +3847,20 @@ left_dblclick:
     xor edx, edx
     mov r8d, [rel g_row_h]
     div r8d
-    cmp eax, [rel g_visible_rows]
-    jge .done
-    add eax, [rel g_scroll_top]
-    cmp eax, [rel g_view_count]
-    jge .done
-    lea rdx, [rel g_view_order]
-    mov eax, [rdx+rax*4]
+    mov r9d, [rel g_visible_rows]
+    test r9d, r9d
+    jle .done
+    cmp eax, r9d
+    jae .done
+    mov edx, [rel g_scroll_top]
+    test edx, edx
+    js .done
+    add eax, edx
+    jc .done
+    mov ecx, eax
+    call view_index_to_track
+    test eax, eax
+    js .done
     mov [rel g_current], eax
     mov [rel g_selected], eax
     mov dword [rel g_pos_tenths], 0
@@ -3712,6 +3906,176 @@ toggle_play_sim:
     add rsp, 0x28
     ret
 
+; ============================================================
+; F-21：唯一窗口 Timer owner。
+; 状态是唯一依据：淡入淡出 20 ms；播放、队列延迟保存或 SMTC 待同步
+; 为 200 ms；桌面歌词可见且其余任务空闲时降到 1 s；否则停用。
+; ============================================================
+timer_smtc_pending:
+    sub rsp, 0x28
+    cmp dword [rel g_smtc_inited], 0
+    je .no
+    cmp qword [rel g_smtc_controls], 0
+    je .no
+    call current_track
+    mov rdx, rax
+    mov ecx, [rel g_current]
+    cmp ecx, [rel g_smtc_sig_track]
+    jne .yes
+    mov rcx, [rdx]
+    cmp rcx, [rel g_smtc_sig_title]
+    jne .yes
+    mov rcx, [rdx+8]
+    cmp rcx, [rel g_smtc_sig_artist]
+    jne .yes
+    mov rcx, [rdx+16]
+    cmp rcx, [rel g_smtc_sig_album]
+    jne .yes
+    mov eax, [rel g_playing]
+    cmp eax, [rel g_smtc_last_playing]
+    jne .yes
+.no:
+    xor eax, eax
+    add rsp, 0x28
+    ret
+.yes:
+    mov eax, 1
+    add rsp, 0x28
+    ret
+
+timer_desired_interval:
+    sub rsp, 0x28
+    cmp dword [rel g_timer_shutdown], 0
+    jne .off
+    cmp qword [rel g_hwnd], 0
+    je .off
+    cmp dword [rel g_fade_active], 0
+    jne .fast
+    cmp dword [rel g_playing], 0
+    jne .work
+    cmp dword [rel g_queue_dirty], 0
+    jne .work
+    call timer_smtc_pending
+    test eax, eax
+    jnz .work
+%if ENABLE_DESKTOP_LYRICS
+    cmp dword [rel g_desktop_lyrics_enabled], 0
+    je .off
+    cmp qword [rel g_lyrics_hwnd], 0
+    je .off
+    ; 暂停时曲目或位置变化仍走原有的 200 ms 响应；1 s 仅作歌词内容变更的低频兜底。
+    mov eax, [rel g_current]
+    cmp eax, [rel g_timer_desktop_track]
+    jne .work
+    mov eax, [rel g_pos_tenths]
+    cmp eax, [rel g_timer_desktop_pos]
+    jne .work
+    jmp .low
+%endif
+.off:
+    xor eax, eax
+    add rsp, 0x28
+    ret
+.fast:
+    mov eax, 20
+    add rsp, 0x28
+    ret
+.work:
+    mov eax, 200
+    add rsp, 0x28
+    ret
+.low:
+    mov eax, 1000
+    add rsp, 0x28
+    ret
+
+timer_sync:
+    sub rsp, 0x38
+    call timer_desired_interval
+    mov [rsp+0x20], eax
+    mov eax, [rel g_timer_interval]
+    mov [rsp+0x24], eax
+    cmp eax, [rsp+0x20]
+    je .done
+    cmp dword [rsp+0x20], 0
+    je .turn_off
+    mov rcx, [rel g_hwnd]
+    test rcx, rcx
+    jz .force_off
+    mov edx, 1
+    mov r8d, [rsp+0x20]
+    xor r9d, r9d
+    call [__imp_SetTimer]
+    test rax, rax
+    jz .set_failed
+    mov eax, [rsp+0x20]
+    mov [rel g_timer_interval], eax
+    cmp dword [rsp+0x24], 0
+    jne .done
+    mov dword [rel g_timer_elapsed], 0
+    jmp .done
+.set_failed:
+    ; 不允许失败后保留旧频率并继续按新频率记账；后续消息会重新尝试设置。
+    cmp dword [rsp+0x24], 0
+    je .clear
+    mov rcx, [rel g_hwnd]
+    test rcx, rcx
+    jz .clear
+    mov edx, 1
+    call [__imp_KillTimer]
+    jmp .clear
+.turn_off:
+    mov rcx, [rel g_hwnd]
+    test rcx, rcx
+    jz .clear
+    mov edx, 1
+    call [__imp_KillTimer]
+.clear:
+    mov dword [rel g_timer_interval], 0
+    mov dword [rel g_timer_elapsed], 0
+    jmp .done
+.force_off:
+    mov dword [rel g_timer_interval], 0
+    mov dword [rel g_timer_elapsed], 0
+.done:
+    add rsp, 0x38
+    ret
+
+timer_shutdown:
+    sub rsp, 0x28
+    mov dword [rel g_timer_shutdown], 1
+    cmp dword [rel g_timer_interval], 0
+    je .clear
+    mov rcx, [rel g_hwnd]
+    test rcx, rcx
+    jz .clear
+    mov edx, 1
+    call [__imp_KillTimer]
+.clear:
+    mov dword [rel g_timer_interval], 0
+    mov dword [rel g_timer_elapsed], 0
+    add rsp, 0x28
+    ret
+
+on_timer_tick:
+    sub rsp, 0x28
+    mov eax, [rel g_timer_interval]
+    test eax, eax
+    jz .sync
+    add [rel g_timer_elapsed], eax
+    cmp dword [rel g_fade_active], 0
+    je .check_work
+    call on_fade_tick
+.check_work:
+    cmp dword [rel g_timer_elapsed], 200
+    jl .sync
+    mov dword [rel g_timer_elapsed], 0
+    call on_timer
+.sync:
+    call timer_sync
+    add rsp, 0x28
+    ret
+
 on_timer:
     sub rsp, 0x28
     cmp dword [rel g_queue_dirty], 0
@@ -3722,9 +4086,17 @@ on_timer:
     mov dword [rel g_queue_dirty_ticks], 0
     call queue_save_file
 .queue_save_done:
+    call timer_smtc_pending
+    test eax, eax
+    jz .smtc_done
     call smtc_tick
+.smtc_done:
 %if ENABLE_DESKTOP_LYRICS
     call desktop_lyrics_update
+    mov eax, [rel g_current]
+    mov [rel g_timer_desktop_track], eax
+    mov eax, [rel g_pos_tenths]
+    mov [rel g_timer_desktop_pos], eax
 %endif
     cmp dword [rel g_seek_drag], 0
     jne .done
@@ -4112,10 +4484,17 @@ invalidate_track_row:
     test ecx, ecx
     js .done
     mov [rsp+0x20], ecx
+    mov r9d, [rel g_view_count]
+    test r9d, r9d
+    jle .done
+    cmp r9d, MAX_TRACKS
+    jbe .view_bound_ok
+    mov r9d, MAX_TRACKS
+.view_bound_ok:
     xor edx, edx
 .loop:
-    cmp edx, [rel g_view_count]
-    jge .done
+    cmp edx, r9d
+    jae .done
     lea r8, [rel g_view_order]
     mov eax, [r8+rdx*4]
     cmp eax, [rsp+0x20]
@@ -4124,7 +4503,10 @@ invalidate_track_row:
     jmp .loop
 .found:
     mov eax, edx
-    sub eax, [rel g_scroll_top]
+    mov r10d, [rel g_scroll_top]
+    test r10d, r10d
+    js .done
+    sub eax, r10d
     js .done
     cmp eax, [rel g_visible_rows]
     jge .done
@@ -5124,19 +5506,29 @@ draw_center:
 draw_list_row:
     sub rsp, 0x88
     mov [rsp+0x5C], ecx
+    test ecx, ecx
+    js .done
+    mov eax, [rel g_visible_rows]
+    test eax, eax
+    jle .done
+    cmp ecx, eax
+    jae .done
     mov eax, [rel g_scroll_top]
+    test eax, eax
+    js .done
     add eax, ecx
-    cmp eax, [rel g_view_count]
-    jge .done
+    jc .done
     mov [rsp+0x20], eax
-    lea rdx, [rel g_view_order]
-    mov eax, [rdx+rax*4]
+    mov ecx, eax
+    call view_index_to_track
+    test eax, eax
+    js .done
     mov [rsp+0x24], eax
     imul eax, TRACK_SIZE
     lea rdx, [rel g_tracks]
     add rax, rdx
     mov [rsp+0x30], rax
-    mov eax, ecx
+    mov eax, [rsp+0x5C]
     imul eax, dword [rel g_row_h]
     add eax, [rel g_rowStartY]
     mov [rsp+0x28], eax
@@ -5235,10 +5627,14 @@ draw_list_row:
     mov eax, [rsp+0x24]
     cmp eax, [rel g_current]
     je .idx_icon
-    lea rcx, [rel index_labels]
-    mov edx, [rsp+0x20]
-    mov rax, [rcx+rdx*8]
-    mov rcx, rax
+    mov ecx, [rsp+0x20]
+    inc ecx
+    lea rdx, [rsp+0x70]
+    mov r8d, 4
+    call format_view_index
+    test eax, eax
+    jz .idx_done
+    lea rcx, [rsp+0x70]
     SET_TEXT g_font_11, g_clr_text3, FLAG_CENTER, 24
     mov edx, [rsp+0x38]
     mov r8d, [rsp+0x28]
@@ -5374,6 +5770,79 @@ draw_list_row:
     call text_line
 .done:
     add rsp, 0x88
+    ret
+
+; ecx=基于当前视图的 0 起位置；eax=有效曲目索引，失败返回 -1。
+; 先验证视图计数/映射容量及曲目有效计数/容量，再返回供调用者计算地址。
+view_index_to_track:
+    test ecx, ecx
+    js .fail
+    mov eax, [rel g_view_count]
+    test eax, eax
+    jle .fail
+    cmp eax, MAX_TRACKS
+    jbe .view_count_ok
+    mov eax, MAX_TRACKS
+.view_count_ok:
+    cmp ecx, eax
+    jae .fail
+    lea rdx, [rel g_view_order]
+    mov eax, [rdx+rcx*4]
+    mov edx, [rel g_track_count]
+    test edx, edx
+    jle .fail
+    cmp edx, MAX_TRACKS
+    jbe .track_count_ok
+    mov edx, MAX_TRACKS
+.track_count_ok:
+    cmp eax, edx
+    jae .fail
+    ret
+.fail:
+    mov eax, -1
+    ret
+
+; ecx=从 1 起的无符号序号；rdx=UTF-16 目标；r8d=目标容量（含终止符）。
+; eax=1 成功，0 失败；失败时不写目标。
+format_view_index:
+    test ecx, ecx
+    jz .fail
+    test rdx, rdx
+    jz .fail
+    test r8d, r8d
+    jle .fail
+    mov r9, rdx
+    mov r10d, ecx
+    mov eax, ecx
+    xor r11d, r11d
+.count_digits:
+    xor edx, edx
+    mov ecx, 10
+    div ecx
+    inc r11d
+    test eax, eax
+    jnz .count_digits
+    lea eax, [r11d+1]
+    cmp eax, r8d
+    ja .fail
+    mov word [r9+r11*2], 0
+    mov ecx, r10d
+    mov r10d, r11d
+    mov r8d, 10
+.write_digits:
+    mov eax, ecx
+    xor edx, edx
+    div r8d
+    add dl, '0'
+    dec r10d
+    mov [r9+r10*2], dx
+    mov ecx, eax
+    test ecx, ecx
+    jnz .write_digits
+    mov eax, 1
+    ret
+.fail:
+    xor eax, eax
     ret
 
 draw_right_panel:
@@ -6440,6 +6909,12 @@ font_slots:
     dq 0
 
 %include "extras.inc"
+%include "track_identity.inc"
+%include "track_identity_runtime.inc"
+%include "playlist_identity.inc"
+%include "queue_identity.inc"
+%include "ordered_identity.inc"
+%include "settings_identity.inc"
 %include "audiofade.inc"
 %include "smtc.inc"
 %include "dpi.inc"

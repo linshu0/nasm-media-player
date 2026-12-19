@@ -1,0 +1,945 @@
+; ============================================================
+; F-11 阶段 1：独立稳定曲目身份册核心（v1；阶段2增补活动清库接口）
+;
+; 本模块不接管 g_tracks、队列/历史/歌单/元数据/歌词或现有 DAT。
+; 调用者提供 TRACK_IDENTITY_FILE_SIZE 字节的可写册内存；内存布局与
+; track_ids_v1.dat 完全相同，因此原子保存无需额外复制或分配。
+;
+; 路径等价沿用 paths_equal_w 的语义：仅 ASCII A-Z 不区分大小写，/ 与 \
+; 等价，其它 Unicode 字符按原值比较。落盘保存规范化后的 '/'+小写形式。
+; 同一规范化路径（含墓碑）终身对应一个 ID；生产清库用 identity_clear_active
+; 把活动项转墓碑，保留 next_id 并增加 generation。identity_reset 保留为
+; 阶段1的显式全量重置接口，不从曲库生命周期调用。
+; ============================================================
+
+%include "track_identity_constants.inc"
+
+global identity_init, identity_reset, identity_clear_active, identity_register_path
+global identity_remove_id, identity_find_path, identity_get_path
+global identity_validate, identity_serialize, identity_deserialize
+global identity_save, identity_load
+
+section .text
+
+; 内部：FNV-1a 64 状态初值与质数。记录 checksum 覆盖全部 256 条记录槽。
+%define TID_FNV_OFFSET 0xCBF29CE484222325
+%define TID_FNV_PRIME  0x00000100000001B3
+%define TID_MAX_QWORD  0xFFFFFFFFFFFFFFFF
+
+; rcx=输入 UTF-16 路径，rdx=hash 输出，r8d=长度输出，r9d=要求已是规范形式
+; 返回 OK；空、超 519 字符或非规范形式返回 INVALID。
+identity_canonical_hash:
+    push rbx
+    push rsi
+    push rdi
+    mov rbx, rcx
+    mov rsi, rdx
+    mov rdi, r8
+    mov r8d, r9d
+    mov rax, TID_FNV_OFFSET
+    mov r10, TID_FNV_PRIME
+    xor r11d, r11d
+.loop:
+    movzx edx, word [rbx]
+    test edx, edx
+    jz .done
+    inc r11d
+    cmp r11d, TRACK_IDENTITY_PATH_CHARS - 1
+    ja .bad
+    mov r9d, edx
+    cmp edx, 0x5C
+    jne .not_slash
+    mov r9d, 0x2F
+.not_slash:
+    cmp edx, 'A'
+    jb .mapped
+    cmp edx, 'Z'
+    ja .mapped
+    add r9d, 0x20
+.mapped:
+    cmp edx, r9d
+    je .canonical
+    test r8d, r8d
+    jnz .bad
+.canonical:
+    xor rax, r9
+    imul rax, r10
+    add rbx, 2
+    jmp .loop
+.done:
+    test r11d, r11d
+    jz .bad
+    mov [rsi], rax
+    mov [rdi], r11d
+    mov eax, TRACK_IDENTITY_OK
+    jmp .ret
+.bad:
+    mov eax, TRACK_IDENTITY_INVALID
+.ret:
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; 内部：rcx=输入路径，rdx=已规范保存的路径；等价返回 1。
+identity_path_matches_stored:
+.loop:
+    movzx eax, word [rcx]
+    movzx r8d, word [rdx]
+    test eax, eax
+    jz .end
+    cmp eax, 0x5C
+    jne .slash_done
+    mov eax, 0x2F
+.slash_done:
+    cmp eax, 'A'
+    jb .case_done
+    cmp eax, 'Z'
+    ja .case_done
+    add eax, 0x20
+.case_done:
+    cmp eax, r8d
+    jne .no
+    add rcx, 2
+    add rdx, 2
+    jmp .loop
+.end:
+    test r8d, r8d
+    jnz .no
+    mov eax, 1
+    ret
+.no:
+    xor eax, eax
+    ret
+
+; 内部：返回全部 256 条记录槽的 FNV-1a 64 校验值。
+identity_compute_checksum:
+    lea rdx, [rcx + TRACK_IDENTITY_HEADER_SIZE]
+    mov ecx, TRACK_IDENTITY_RECORD_BYTES
+    mov rax, TID_FNV_OFFSET
+    mov r8, TID_FNV_PRIME
+.loop:
+    test ecx, ecx
+    jz .done
+    movzx r9d, byte [rdx]
+    xor rax, r9
+    imul rax, r8
+    inc rdx
+    dec ecx
+    jmp .loop
+.done:
+    ret
+
+; 内部：把当前记录槽校验值写回册头。
+identity_rehash:
+    push rbx
+    sub rsp, 0x20
+    mov rbx, rcx
+    call identity_compute_checksum
+    mov [rbx + TRACK_IDENTITY_HDR_CHECKSUM], rax
+    add rsp, 0x20
+    pop rbx
+    ret
+
+; rcx=册；验证 magic/版本/固定尺寸/checksum、字段边界、规范路径、
+; ID/路径唯一性、记录代次、未用槽清零。只读，成功返回 OK。
+identity_validate:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 0x50
+    test rcx, rcx
+    jz .invalid
+    mov rbx, rcx
+    mov rax, TRACK_IDENTITY_MAGIC
+    cmp [rbx + TRACK_IDENTITY_HDR_MAGIC_GEN], rax
+    jne .corrupt
+    cmp dword [rbx + TRACK_IDENTITY_HDR_VERSION], TRACK_IDENTITY_VERSION
+    jne .corrupt
+    cmp dword [rbx + TRACK_IDENTITY_HDR_SIZE], TRACK_IDENTITY_HEADER_SIZE
+    jne .corrupt
+    cmp dword [rbx + TRACK_IDENTITY_HDR_CAPACITY], TRACK_IDENTITY_CAPACITY
+    jne .corrupt
+    cmp qword [rbx + TRACK_IDENTITY_HDR_GENERATION], 0
+    je .corrupt
+    cmp qword [rbx + TRACK_IDENTITY_HDR_NEXT_ID], 0
+    je .corrupt
+    mov edi, [rbx + TRACK_IDENTITY_HDR_COUNT]
+    cmp edi, TRACK_IDENTITY_CAPACITY
+    ja .corrupt
+
+    mov rcx, rbx
+    call identity_compute_checksum
+    cmp rax, [rbx + TRACK_IDENTITY_HDR_CHECKSUM]
+    jne .corrupt
+
+    xor esi, esi
+.record_loop:
+    cmp esi, edi
+    jae .unused_records
+    mov eax, esi
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea r8, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
+    mov [rsp + 0x30], r8
+    cmp qword [r8 + TRACK_IDENTITY_REC_ID], 0
+    je .corrupt
+    mov rax, [rbx + TRACK_IDENTITY_HDR_NEXT_ID]
+    cmp [r8 + TRACK_IDENTITY_REC_ID], rax
+    jae .corrupt
+    cmp dword [r8 + TRACK_IDENTITY_REC_FLAGS], TRACK_IDENTITY_FLAG_ACTIVE
+    jb .corrupt
+    cmp dword [r8 + TRACK_IDENTITY_REC_FLAGS], TRACK_IDENTITY_FLAG_TOMBSTONE
+    ja .corrupt
+    cmp qword [r8 + TRACK_IDENTITY_REC_GENERATION], 0
+    je .corrupt
+    mov eax, [r8 + TRACK_IDENTITY_REC_PATH_LEN]
+    test eax, eax
+    jz .corrupt
+    cmp eax, TRACK_IDENTITY_PATH_CHARS - 1
+    ja .corrupt
+
+    lea rcx, [r8 + TRACK_IDENTITY_REC_PATH]
+    lea rdx, [rsp + 0x20]
+    lea r8, [rsp + 0x28]
+    mov r9d, 1
+    call identity_canonical_hash
+    test eax, eax
+    jnz .corrupt
+    mov r8, [rsp + 0x30]
+    mov eax, [rsp + 0x28]
+    cmp eax, [r8 + TRACK_IDENTITY_REC_PATH_LEN]
+    jne .corrupt
+    mov rdx, [rsp + 0x20]
+    cmp rdx, [r8 + TRACK_IDENTITY_REC_PATH_HASH]
+    jne .corrupt
+
+    mov eax, [r8 + TRACK_IDENTITY_REC_PATH_LEN]
+    cmp word [r8 + rax*2 + TRACK_IDENTITY_REC_PATH], 0
+    jne .corrupt
+    lea rdx, [r8 + rax*2 + TRACK_IDENTITY_REC_PATH + 2]
+    mov ecx, TRACK_IDENTITY_PATH_CHARS - 1
+    sub ecx, eax
+.tail_loop:
+    test ecx, ecx
+    jz .tail_ok
+    cmp word [rdx], 0
+    jne .corrupt
+    add rdx, 2
+    dec ecx
+    jmp .tail_loop
+.tail_ok:
+    ; 与所有较早记录比较 ID 和规范化路径，同时覆盖活动项与墓碑。
+    mov dword [rsp + 0x38], 0
+.previous_loop:
+    mov edx, [rsp + 0x38]
+    cmp edx, esi
+    jae .record_valid
+    mov eax, edx
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea r9, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
+    mov r8, [rsp + 0x30]
+    mov rax, [r8 + TRACK_IDENTITY_REC_ID]
+    cmp rax, [r9 + TRACK_IDENTITY_REC_ID]
+    je .corrupt
+    mov rax, [r8 + TRACK_IDENTITY_REC_PATH_HASH]
+    cmp rax, [r9 + TRACK_IDENTITY_REC_PATH_HASH]
+    jne .next_previous
+    lea rcx, [r8 + TRACK_IDENTITY_REC_PATH]
+    lea rdx, [r9 + TRACK_IDENTITY_REC_PATH]
+    call identity_path_matches_stored
+    test eax, eax
+    jnz .corrupt
+.next_previous:
+    inc dword [rsp + 0x38]
+    jmp .previous_loop
+.record_valid:
+    inc esi
+    jmp .record_loop
+
+.unused_records:
+    cmp esi, TRACK_IDENTITY_CAPACITY
+    jae .valid
+    mov eax, esi
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea rdx, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
+    mov ecx, TRACK_IDENTITY_RECORD_SIZE / 8
+.unused_zero_loop:
+    test ecx, ecx
+    jz .unused_next
+    cmp qword [rdx], 0
+    jne .corrupt
+    add rdx, 8
+    dec ecx
+    jmp .unused_zero_loop
+.unused_next:
+    inc esi
+    jmp .unused_records
+
+.valid:
+    mov eax, TRACK_IDENTITY_OK
+    jmp .return
+.invalid:
+    mov eax, TRACK_IDENTITY_INVALID
+    jmp .return
+.corrupt:
+    mov eax, TRACK_IDENTITY_CORRUPT
+.return:
+    add rsp, 0x50
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx=新册内存；清零并写入空册（generation=1、next_id=1）。
+identity_init:
+    push rbx
+    push rdi
+    sub rsp, 0x28
+    test rcx, rcx
+    jz .invalid
+    mov rbx, rcx
+    mov rdi, rcx
+    xor eax, eax
+    mov ecx, TRACK_IDENTITY_FILE_SIZE / 8
+    cld
+    rep stosq
+    mov rax, TRACK_IDENTITY_MAGIC
+    mov [rbx + TRACK_IDENTITY_HDR_MAGIC_GEN], rax
+    mov dword [rbx + TRACK_IDENTITY_HDR_VERSION], TRACK_IDENTITY_VERSION
+    mov dword [rbx + TRACK_IDENTITY_HDR_SIZE], TRACK_IDENTITY_HEADER_SIZE
+    mov qword [rbx + TRACK_IDENTITY_HDR_GENERATION], 1
+    mov qword [rbx + TRACK_IDENTITY_HDR_NEXT_ID], 1
+    mov dword [rbx + TRACK_IDENTITY_HDR_CAPACITY], TRACK_IDENTITY_CAPACITY
+    mov rcx, rbx
+    call identity_rehash
+    mov eax, TRACK_IDENTITY_OK
+    jmp .done
+.invalid:
+    mov eax, TRACK_IDENTITY_INVALID
+.done:
+    add rsp, 0x28
+    pop rdi
+    pop rbx
+    ret
+
+; rcx=册；清空路径映射，保留 next_id，目录 generation 加一。
+identity_reset:
+    push rbx
+    push rdi
+    sub rsp, 0x28
+    mov rbx, rcx
+    call identity_validate
+    test eax, eax
+    jnz .done
+    mov rax, TID_MAX_QWORD
+    cmp [rbx + TRACK_IDENTITY_HDR_GENERATION], rax
+    je .exhausted
+    lea rdi, [rbx + TRACK_IDENTITY_HEADER_SIZE]
+    xor eax, eax
+    mov ecx, TRACK_IDENTITY_RECORD_BYTES / 8
+    cld
+    rep stosq
+    inc qword [rbx + TRACK_IDENTITY_HDR_GENERATION]
+    mov dword [rbx + TRACK_IDENTITY_HDR_COUNT], 0
+    mov rcx, rbx
+    call identity_rehash
+    mov eax, TRACK_IDENTITY_OK
+    jmp .done
+.exhausted:
+    mov eax, TRACK_IDENTITY_EXHAUSTED
+.done:
+    add rsp, 0x28
+    pop rdi
+    pop rbx
+    ret
+
+; rcx=册；把现有活动映射全部转为墓碑，目录 generation 加一。
+; 记录数与 next_id 保留，因此历史路径仍占用原记录，旧 ID 不会被新路径复用。
+; 清库前先检查所有可能失败的边界，失败时不留下半更新状态。
+identity_clear_active:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 0x30
+    mov rbx, rcx
+    call identity_validate
+    test eax, eax
+    jnz .done
+    mov rax, TID_MAX_QWORD
+    cmp [rbx + TRACK_IDENTITY_HDR_GENERATION], rax
+    je .exhausted
+    mov edi, [rbx + TRACK_IDENTITY_HDR_COUNT]
+    xor esi, esi
+.preflight:
+    cmp esi, edi
+    jae .apply
+    mov eax, esi
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea r8, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
+    cmp dword [r8 + TRACK_IDENTITY_REC_FLAGS], TRACK_IDENTITY_FLAG_ACTIVE
+    jne .preflight_next
+    mov rax, TID_MAX_QWORD
+    cmp [r8 + TRACK_IDENTITY_REC_GENERATION], rax
+    je .exhausted
+.preflight_next:
+    inc esi
+    jmp .preflight
+.apply:
+    inc qword [rbx + TRACK_IDENTITY_HDR_GENERATION]
+    xor esi, esi
+.apply_loop:
+    cmp esi, edi
+    jae .changed
+    mov eax, esi
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea r8, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
+    cmp dword [r8 + TRACK_IDENTITY_REC_FLAGS], TRACK_IDENTITY_FLAG_ACTIVE
+    jne .apply_next
+    mov dword [r8 + TRACK_IDENTITY_REC_FLAGS], TRACK_IDENTITY_FLAG_TOMBSTONE
+    inc qword [r8 + TRACK_IDENTITY_REC_GENERATION]
+.apply_next:
+    inc esi
+    jmp .apply_loop
+.changed:
+    mov rcx, rbx
+    call identity_rehash
+    mov eax, TRACK_IDENTITY_OK
+    jmp .done
+.exhausted:
+    mov eax, TRACK_IDENTITY_EXHAUSTED
+.done:
+    add rsp, 0x30
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx=册，rdx=ID；活动项转墓碑。成功返回 OK，未命中/已墓碑返回 NO_MATCH。
+identity_remove_id:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 0x30
+    mov rbx, rcx
+    mov rsi, rdx
+    call identity_validate
+    test eax, eax
+    jnz .done
+    test rsi, rsi
+    jz .no_match
+    mov edi, [rbx + TRACK_IDENTITY_HDR_COUNT]
+.loop:
+    test edi, edi
+    jz .no_match
+    mov eax, edi
+    dec eax
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea rcx, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
+    cmp [rcx + TRACK_IDENTITY_REC_ID], rsi
+    jne .next
+    cmp dword [rcx + TRACK_IDENTITY_REC_FLAGS], TRACK_IDENTITY_FLAG_ACTIVE
+    jne .no_match
+    cmp qword [rcx + TRACK_IDENTITY_REC_GENERATION], TID_MAX_QWORD
+    je .exhausted
+    mov dword [rcx + TRACK_IDENTITY_REC_FLAGS], TRACK_IDENTITY_FLAG_TOMBSTONE
+    inc qword [rcx + TRACK_IDENTITY_REC_GENERATION]
+    mov rcx, rbx
+    call identity_rehash
+    mov eax, TRACK_IDENTITY_OK
+    jmp .done
+.next:
+    dec edi
+    jmp .loop
+.no_match:
+    mov eax, TRACK_IDENTITY_NO_MATCH
+    jmp .done
+.exhausted:
+    mov eax, TRACK_IDENTITY_EXHAUSTED
+.done:
+    add rsp, 0x30
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx=册，rdx=路径，r8=可选 ID 输出；返回 CREATED/FOUND/REVIVED 或错误。
+identity_register_path:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 0x60
+    mov rbx, rcx
+    mov [rsp + 0x28], rdx
+    mov [rsp + 0x30], r8
+    call identity_validate
+    test eax, eax
+    jnz .done
+    mov rcx, [rsp + 0x28]
+    test rcx, rcx
+    jz .invalid
+    lea rdx, [rsp + 0x38]
+    lea r8, [rsp + 0x40]
+    xor r9d, r9d
+    call identity_canonical_hash
+    test eax, eax
+    jnz .invalid
+
+    xor esi, esi
+    mov edi, [rbx + TRACK_IDENTITY_HDR_COUNT]
+.scan:
+    cmp esi, edi
+    jae .allocate
+    mov eax, esi
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea r8, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
+    mov [rsp + 0x48], r8
+    mov rax, [rsp + 0x38]
+    cmp rax, [r8 + TRACK_IDENTITY_REC_PATH_HASH]
+    jne .next
+    mov rcx, [rsp + 0x28]
+    lea rdx, [r8 + TRACK_IDENTITY_REC_PATH]
+    call identity_path_matches_stored
+    test eax, eax
+    jz .next
+    mov r8, [rsp + 0x48]
+    cmp dword [r8 + TRACK_IDENTITY_REC_FLAGS], TRACK_IDENTITY_FLAG_ACTIVE
+    je .found
+    cmp qword [r8 + TRACK_IDENTITY_REC_GENERATION], TID_MAX_QWORD
+    je .exhausted
+    mov dword [r8 + TRACK_IDENTITY_REC_FLAGS], TRACK_IDENTITY_FLAG_ACTIVE
+    inc qword [r8 + TRACK_IDENTITY_REC_GENERATION]
+    mov rcx, rbx
+    call identity_rehash
+    mov rax, [rsp + 0x48]
+    mov rax, [rax + TRACK_IDENTITY_REC_ID]
+    mov rcx, [rsp + 0x30]
+    test rcx, rcx
+    jz .revived
+    mov [rcx], rax
+.revived:
+    mov eax, TRACK_IDENTITY_REVIVED
+    jmp .done
+.found:
+    mov rax, [r8 + TRACK_IDENTITY_REC_ID]
+    mov rcx, [rsp + 0x30]
+    test rcx, rcx
+    jz .found_status
+    mov [rcx], rax
+.found_status:
+    mov eax, TRACK_IDENTITY_FOUND
+    jmp .done
+.next:
+    inc esi
+    jmp .scan
+
+.allocate:
+    cmp edi, TRACK_IDENTITY_CAPACITY
+    jae .full
+    mov rax, [rbx + TRACK_IDENTITY_HDR_NEXT_ID]
+    test rax, rax
+    jz .exhausted
+    mov rdx, TID_MAX_QWORD
+    cmp rax, rdx
+    je .exhausted
+    mov [rsp + 0x50], rax
+    mov [rsp + 0x44], edi
+    mov eax, edi
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea rdi, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
+    mov [rsp + 0x48], rdi
+    xor eax, eax
+    mov ecx, TRACK_IDENTITY_RECORD_SIZE / 8
+    cld
+    rep stosq
+    mov r8, [rsp + 0x48]
+    mov rax, [rsp + 0x50]
+    mov [r8 + TRACK_IDENTITY_REC_ID], rax
+    mov rax, [rsp + 0x38]
+    mov [r8 + TRACK_IDENTITY_REC_PATH_HASH], rax
+    mov qword [r8 + TRACK_IDENTITY_REC_GENERATION], 1
+    mov dword [r8 + TRACK_IDENTITY_REC_FLAGS], TRACK_IDENTITY_FLAG_ACTIVE
+    mov eax, [rsp + 0x40]
+    mov [r8 + TRACK_IDENTITY_REC_PATH_LEN], eax
+
+    mov rcx, [rsp + 0x28]
+    lea rdi, [r8 + TRACK_IDENTITY_REC_PATH]
+.copy_path:
+    movzx edx, word [rcx]
+    test edx, edx
+    jz .path_copied
+    cmp edx, 0x5C
+    jne .copy_slash_done
+    mov edx, 0x2F
+.copy_slash_done:
+    cmp edx, 'A'
+    jb .copy_case_done
+    cmp edx, 'Z'
+    ja .copy_case_done
+    add edx, 0x20
+.copy_case_done:
+    mov word [rdi], dx
+    add rcx, 2
+    add rdi, 2
+    jmp .copy_path
+.path_copied:
+    mov word [rdi], 0
+    inc qword [rbx + TRACK_IDENTITY_HDR_NEXT_ID]
+    mov eax, [rsp + 0x44]
+    inc eax
+    mov [rbx + TRACK_IDENTITY_HDR_COUNT], eax
+    mov rcx, rbx
+    call identity_rehash
+    mov rax, [rsp + 0x50]
+    mov rcx, [rsp + 0x30]
+    test rcx, rcx
+    jz .created_status
+    mov [rcx], rax
+.created_status:
+    mov eax, TRACK_IDENTITY_CREATED
+    jmp .done
+.full:
+    mov eax, TRACK_IDENTITY_FULL
+    jmp .done
+.invalid:
+    mov eax, TRACK_IDENTITY_INVALID
+    jmp .done
+.exhausted:
+    mov eax, TRACK_IDENTITY_EXHAUSTED
+.done:
+    add rsp, 0x60
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx=册，rdx=路径，r8=可选活动 ID 输出；墓碑不算命中。
+identity_find_path:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 0x40
+    mov rbx, rcx
+    mov [rsp + 0x38], rdx
+    mov [rsp + 0x30], r8
+    call identity_validate
+    test eax, eax
+    jnz .done
+    mov rcx, [rsp + 0x38]
+    test rcx, rcx
+    jz .invalid
+    lea rdx, [rsp + 0x20]
+    lea r8, [rsp + 0x28]
+    xor r9d, r9d
+    call identity_canonical_hash
+    test eax, eax
+    jnz .invalid
+    xor esi, esi
+    mov edi, [rbx + TRACK_IDENTITY_HDR_COUNT]
+.scan:
+    cmp esi, edi
+    jae .no_match
+    mov eax, esi
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea r8, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
+    mov rax, [rsp + 0x20]
+    cmp rax, [r8 + TRACK_IDENTITY_REC_PATH_HASH]
+    jne .next
+    cmp dword [r8 + TRACK_IDENTITY_REC_FLAGS], TRACK_IDENTITY_FLAG_ACTIVE
+    jne .next
+    mov rcx, [rsp + 0x38]
+    lea rdx, [r8 + TRACK_IDENTITY_REC_PATH]
+    call identity_path_matches_stored
+    test eax, eax
+    jz .next
+    mov eax, esi
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea r8, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
+    mov rax, [r8 + TRACK_IDENTITY_REC_ID]
+    mov rcx, [rsp + 0x30]
+    test rcx, rcx
+    jz .found
+    mov [rcx], rax
+.found:
+    mov eax, TRACK_IDENTITY_FOUND
+    jmp .done
+.next:
+    inc esi
+    jmp .scan
+.no_match:
+    mov eax, TRACK_IDENTITY_NO_MATCH
+    jmp .done
+.invalid:
+    mov eax, TRACK_IDENTITY_INVALID
+.done:
+    add rsp, 0x40
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx=册，rdx=ID，r8=输出 UTF-16 路径，r9d=输出容量（含终止符）。
+identity_get_path:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 0x40
+    mov rbx, rcx
+    mov rsi, rdx
+    mov [rsp + 0x38], r8
+    mov [rsp + 0x30], r9d
+    call identity_validate
+    test eax, eax
+    jnz .done
+    cmp qword [rsp + 0x38], 0
+    je .invalid
+    test rsi, rsi
+    jz .no_match
+    mov edi, [rbx + TRACK_IDENTITY_HDR_COUNT]
+.scan:
+    test edi, edi
+    jz .no_match
+    mov eax, edi
+    dec eax
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea r8, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
+    cmp [r8 + TRACK_IDENTITY_REC_ID], rsi
+    jne .next
+    cmp dword [r8 + TRACK_IDENTITY_REC_FLAGS], TRACK_IDENTITY_FLAG_ACTIVE
+    jne .no_match
+    mov ecx, [r8 + TRACK_IDENTITY_REC_PATH_LEN]
+    cmp [rsp + 0x30], ecx
+    jbe .invalid
+    mov eax, ecx
+    inc eax
+    mov ecx, eax
+    lea rsi, [r8 + TRACK_IDENTITY_REC_PATH]
+    mov rdi, [rsp + 0x38]
+    cld
+    rep movsw
+    mov eax, TRACK_IDENTITY_OK
+    jmp .done
+.next:
+    dec edi
+    jmp .scan
+.no_match:
+    mov eax, TRACK_IDENTITY_NO_MATCH
+    jmp .done
+.invalid:
+    mov eax, TRACK_IDENTITY_INVALID
+.done:
+    add rsp, 0x40
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx=有效册，rdx=TRACK_IDENTITY_FILE_SIZE 字节输出，r8d=该长度。
+; 验证失败或尺寸不符不写输出。成功复制与文件完全同构的快照。
+identity_serialize:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 0x20
+    mov rbx, rcx
+    mov rsi, rdx
+    mov edi, r8d
+    call identity_validate
+    test eax, eax
+    jnz .done
+    test rsi, rsi
+    jz .invalid
+    cmp edi, TRACK_IDENTITY_FILE_SIZE
+    jne .invalid
+    mov rdi, rsi
+    mov rsi, rbx
+    mov ecx, TRACK_IDENTITY_FILE_SIZE / 8
+    cld
+    rep movsq
+    mov eax, TRACK_IDENTITY_OK
+    jmp .done
+.invalid:
+    mov eax, TRACK_IDENTITY_INVALID
+.done:
+    add rsp, 0x20
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx=目标册，rdx=固定尺寸输入，r8d=该长度；输入整个通过验证后才覆盖。
+identity_deserialize:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 0x20
+    mov rbx, rcx
+    mov rsi, rdx
+    mov edi, r8d
+    test rbx, rbx
+    jz .invalid
+    test rsi, rsi
+    jz .invalid
+    cmp edi, TRACK_IDENTITY_FILE_SIZE
+    jne .corrupt
+    mov rcx, rsi
+    call identity_validate
+    test eax, eax
+    jnz .done
+    mov rdi, rbx
+    mov ecx, TRACK_IDENTITY_FILE_SIZE / 8
+    cld
+    rep movsq
+    mov eax, TRACK_IDENTITY_OK
+    jmp .done
+.invalid:
+    mov eax, TRACK_IDENTITY_INVALID
+    jmp .done
+.corrupt:
+    mov eax, TRACK_IDENTITY_CORRUPT
+.done:
+    add rsp, 0x20
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx=有效册，rdx=track_ids_v1.dat 路径。复用现有 write_file_atomic。
+; 验证或写盘失败均由调用者按非 OK 处理；本函数不修改内存册。
+identity_save:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 0x20
+    mov rbx, rcx
+    mov rsi, rdx
+    call identity_validate
+    test eax, eax
+    jnz .done
+    test rsi, rsi
+    jz .invalid
+    mov rcx, rsi
+    mov rdx, rbx
+    mov r8d, TRACK_IDENTITY_FILE_SIZE
+    call write_file_atomic
+    test eax, eax
+    jz .io
+    mov eax, TRACK_IDENTITY_OK
+    jmp .done
+.io:
+    mov eax, TRACK_IDENTITY_IO_ERROR
+    jmp .done
+.invalid:
+    mov eax, TRACK_IDENTITY_INVALID
+.done:
+    add rsp, 0x20
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx=目标册，rdx=文件路径。仅在同尺寸完整读入且验证通过后覆盖目标册。
+identity_load:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 0x80
+    mov rbx, rcx
+    mov rsi, rdx
+    test rbx, rbx
+    jz .invalid
+    test rsi, rsi
+    jz .invalid
+
+    mov rcx, rsi
+    mov edx, 0x80000000
+    mov r8d, 1
+    xor r9d, r9d
+    mov qword [rsp + 0x20], 3
+    mov qword [rsp + 0x28], 0x80
+    mov qword [rsp + 0x30], 0
+    call [__imp_CreateFileW]
+    mov rdx, -1
+    cmp rax, rdx
+    je .io
+    mov [rsp + 0x38], rax
+    mov rcx, rax
+    xor edx, edx
+    call [__imp_GetFileSize]
+    cmp eax, TRACK_IDENTITY_FILE_SIZE
+    jne .bad_size
+
+    xor ecx, ecx
+    mov edx, TRACK_IDENTITY_FILE_SIZE
+    mov r8d, 0x3000
+    mov r9d, 4
+    call [__imp_VirtualAlloc]
+    test rax, rax
+    jz .alloc_failed
+    mov [rsp + 0x40], rax
+    mov rcx, [rsp + 0x38]
+    mov rdx, rax
+    mov r8d, TRACK_IDENTITY_FILE_SIZE
+    lea r9, [rsp + 0x48]
+    mov qword [rsp + 0x20], 0
+    call [__imp_ReadFile]
+    test eax, eax
+    jz .read_failed
+    cmp dword [rsp + 0x48], TRACK_IDENTITY_FILE_SIZE
+    jne .read_failed
+
+    mov rcx, [rsp + 0x38]
+    call [__imp_CloseHandle]
+    test eax, eax
+    jz .close_failed
+    mov rcx, rbx
+    mov rdx, [rsp + 0x40]
+    mov r8d, TRACK_IDENTITY_FILE_SIZE
+    call identity_deserialize
+    mov [rsp + 0x50], eax
+    mov rcx, [rsp + 0x40]
+    xor edx, edx
+    mov r8d, 0x8000
+    call [__imp_VirtualFree]
+    test eax, eax
+    jz .free_failed
+    mov eax, [rsp + 0x50]
+    jmp .done
+
+.bad_size:
+    mov rcx, [rsp + 0x38]
+    call [__imp_CloseHandle]
+    mov eax, TRACK_IDENTITY_CORRUPT
+    jmp .done
+.alloc_failed:
+    mov rcx, [rsp + 0x38]
+    call [__imp_CloseHandle]
+.io:
+    mov eax, TRACK_IDENTITY_IO_ERROR
+    jmp .done
+.read_failed:
+    mov rcx, [rsp + 0x38]
+    call [__imp_CloseHandle]
+    mov rcx, [rsp + 0x40]
+    xor edx, edx
+    mov r8d, 0x8000
+    call [__imp_VirtualFree]
+    mov eax, TRACK_IDENTITY_IO_ERROR
+    jmp .done
+.close_failed:
+    mov rcx, [rsp + 0x40]
+    xor edx, edx
+    mov r8d, 0x8000
+    call [__imp_VirtualFree]
+    mov eax, TRACK_IDENTITY_IO_ERROR
+    jmp .done
+.free_failed:
+    mov eax, TRACK_IDENTITY_IO_ERROR
+    jmp .done
+.invalid:
+    mov eax, TRACK_IDENTITY_INVALID
+.done:
+    add rsp, 0x80
+    pop rdi
+    pop rsi
+    pop rbx
+    ret

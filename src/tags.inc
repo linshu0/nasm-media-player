@@ -10,8 +10,7 @@ BASS_TAG_MF        equ 13
 BASS_TAG_RIFF_INFO equ 0x100
 CP_ACP             equ 0
 CP_UTF8            equ 65001
-; 修复 F-19：标签文本显示字段容量集中定义（260 字符含终止符；路径缓冲另有 520 字符常量）
-TAG_TEXT_MAX_CHARS equ 260
+MB_ERR_INVALID_CHARS equ 8
 
 section .data
 tag_key_title  db 'TITLE', 0
@@ -50,108 +49,461 @@ tag_key_match:
     xor eax, eax
     ret
 
-; ecx=codepage, rdx=NUL 结尾源, r8=目标, r9d=目标字符数
-tag_mb_to_wide:
-    sub rsp, 0x38
-    mov [rsp+0x20], r8
-    mov [rsp+0x28], r9
-    mov r8, rdx
-    mov r9d, -1
-    xor edx, edx
-    call [__imp_MultiByteToWideChar]
-    add rsp, 0x38
-    ret
+; 单字节宽字符转换的公共实现。
+; ecx=代码页, rdx=源, r8d=源字节数, r9=目标, r10d=目标 WCHAR 容量。
+; r10 是 Win64 调用者可破坏寄存器，这里用作项目内部第五个参数，所有调用点
+; 均在 tags.inc 内；Windows API 仍按标准四参数 ABI 调用。容量含末尾 NUL。
+; UTF-8 使用 MB_ERR_INVALID_CHARS 严格校验；CP_ACP/Latin-1 保持 Windows
+; 自身映射约定。返回值见 TAG_CONVERT_*；截断时只保留完整字符并总是终止。
+tag_mb_to_wide_common:
+    sub rsp, 0x88
+    mov [rsp+0x40], rdx
+    mov [rsp+0x48], r9
+    mov dword [rsp+0x54], r10d
+    mov dword [rsp+0x58], ecx
+    mov dword [rsp+0x50], r8d
+    test rdx, rdx
+    jz .bad_argument
+    test r9, r9
+    jz .bad_argument
+    test r10d, r10d
+    jz .bad_argument
+    mov word [r9], 0
+    test r8d, r8d
+    jz .empty
 
-; ecx=codepage, rdx=源, r8d=源字节数, r9=目标（最多 TAG_TEXT_MAX_CHARS-1 个字符）
-tag_mb_to_wide_len:
-    sub rsp, 0x38
-    mov [rsp+0x20], r9
-    mov qword [rsp+0x28], TAG_TEXT_MAX_CHARS
-    mov r9d, r8d
-    mov r8, rdx
-    xor edx, edx
+    ; 固定长度标签可用 NUL 说明文本结束，但其后只能有零填充；发现非零内容
+    ; 就不能把它静默当成普通字符串终止符。
+    xor eax, eax
+.scan_nul:
+    cmp eax, r8d
+    jge .no_nul
+    cmp byte [rdx+rax], 0
+    je .found_nul
+    inc eax
+    jmp .scan_nul
+.found_nul:
+    mov [rsp+0x50], eax
+    lea ecx, [eax+1]
+.check_tail:
+    cmp ecx, r8d
+    jge .length_ready
+    cmp byte [rdx+rcx], 0
+    jne .embedded_nul
+    inc ecx
+    jmp .check_tail
+.no_nul:
+.length_ready:
+    cmp dword [rsp+0x50], 0
+    je .empty
+
+    mov dword [rsp+0x5C], 0
+    cmp dword [rsp+0x58], CP_UTF8
+    jne .flags_ready
+    mov dword [rsp+0x5C], MB_ERR_INVALID_CHARS
+.flags_ready:
+    mov ecx, [rsp+0x58]
+    mov edx, [rsp+0x5C]
+    mov r8, [rsp+0x40]
+    mov r9d, [rsp+0x50]
+    mov qword [rsp+0x20], 0
+    mov dword [rsp+0x28], 0
     call [__imp_MultiByteToWideChar]
-    mov rdx, [rsp+0x20]
     test eax, eax
-    jle .zero
-    cmp eax, TAG_TEXT_MAX_CHARS
-    jge .last
-    mov word [rdx+rax*2], 0
-    jmp .done
-.last:
-    mov word [rdx+(TAG_TEXT_MAX_CHARS-1)*2], 0
-    jmp .done
-.zero:
-    mov word [rdx], 0
-.done:
-    add rsp, 0x38
-    ret
+    jz .invalid_encoding
+    mov [rsp+0x60], eax          ; 完整转换所需 WCHAR 数
+    mov eax, [rsp+0x54]
+    dec eax
+    mov [rsp+0x64], eax          ; 可写内容容量，不含 NUL
+    mov ecx, [rsp+0x60]
+    cmp ecx, eax
+    jbe .convert_full
 
-; ecx=UTF-16 源, edx=字节数, r8=目标, r9d=编码（1 或 2）
-tag_utf16_to_wide:
-    mov r10d, r9d
-    xor r11d, r11d
-    cmp r10d, 1
-    jne .check_be
-    cmp edx, 2
-    jl .finish_start
-    movzx eax, word [rcx]
-    cmp ax, 0xFEFF
-    je .skip_le
-    cmp ax, 0xFFFE
-    je .skip_be
-    jmp .scan
-.skip_le:
-    add rcx, 2
-    sub edx, 2
-    jmp .scan
-.skip_be:
-    add rcx, 2
-    sub edx, 2
-    mov r11d, 1
-    jmp .scan
-.check_be:
-    cmp r10d, 2
-    jne .finish_start
-    mov r11d, 1
-.scan:
-    xor r10d, r10d
-.scan_loop:
-    cmp edx, 2
-    jl .finish
-    cmp r11d, 0
-    jne .read_be
-    movzx r9d, word [rcx]
-    jmp .got_char
-.read_be:
-    movzx r9d, byte [rcx]
-    shl r9d, 8
-    movzx eax, byte [rcx+1]
-    or r9d, eax
-.got_char:
+    ; 目标不足。先二分寻找不超过容量、且能由 Win32 独立解码的最大字节前缀。
+    mov dword [rsp+0x68], 0
+    mov eax, [rsp+0x50]
+    mov [rsp+0x6C], eax
+.prefix_search:
+    mov eax, [rsp+0x68]
+    cmp eax, [rsp+0x6C]
+    jge .prefix_found
+    add eax, [rsp+0x6C]
+    inc eax
+    shr eax, 1
+    mov [rsp+0x70], eax
+    mov ecx, [rsp+0x58]
+    mov edx, [rsp+0x5C]
+    mov r8, [rsp+0x40]
+    mov r9d, eax
+    mov qword [rsp+0x20], 0
+    mov dword [rsp+0x28], 0
+    call [__imp_MultiByteToWideChar]
+    test eax, eax
+    jz .prefix_too_long
+    cmp eax, [rsp+0x64]
+    ja .prefix_too_long
+    mov eax, [rsp+0x70]
+    mov [rsp+0x68], eax
+    jmp .prefix_search
+.prefix_too_long:
+    mov eax, [rsp+0x70]
+    dec eax
+    mov [rsp+0x6C], eax
+    jmp .prefix_search
+.prefix_found:
+    ; DBCS 下尾随前导字节可能被宽松代码页映射；按代码页逐字节确认 DBCS
+    ; 边界，避免截断在多字节字符中间。UTF-8 已在上面严格验证前缀。
+    cmp dword [rsp+0x58], CP_UTF8
+    je .prefix_ready
+    mov dword [rsp+0x74], 0
+    mov dword [rsp+0x78], 0
+.dbcs_scan:
+    mov eax, [rsp+0x74]
+    cmp eax, [rsp+0x68]
+    jae .dbcs_done
+    mov [rsp+0x7C], eax
+    mov ecx, [rsp+0x58]
+    mov rdx, [rsp+0x40]
+    movzx edx, byte [rdx+rax]
+    call [__imp_IsDBCSLeadByteEx]
+    mov [rsp+0x80], eax
+    mov ecx, [rsp+0x7C]
+    inc ecx
+    cmp dword [rsp+0x80], 0
+    je .dbcs_one
+    add ecx, 1
+    cmp ecx, [rsp+0x68]
+    ja .dbcs_done
+.dbcs_one:
+    mov [rsp+0x74], ecx
+    mov [rsp+0x78], ecx
+    jmp .dbcs_scan
+.dbcs_done:
+    mov eax, [rsp+0x78]
+    mov [rsp+0x68], eax
+.prefix_ready:
+    mov r9d, [rsp+0x68]
     test r9d, r9d
-    jz .finish
-    cmp r10d, 259
-    jge .finish
-    mov word [r8], r9w
-    add r8, 2
-    inc r10d
-    add rcx, 2
-    sub edx, 2
-    jmp .scan_loop
-.finish:
-    mov word [r8], 0
+    jz .truncated_empty
+    mov ecx, [rsp+0x58]
+    mov edx, [rsp+0x5C]
+    mov r8, [rsp+0x40]
+    mov qword [rsp+0x20], 0
+    mov eax, [rsp+0x54]
+    mov dword [rsp+0x28], eax
+    mov rax, [rsp+0x48]
+    mov [rsp+0x20], rax
+    call [__imp_MultiByteToWideChar]
+    test eax, eax
+    jz .invalid_encoding
+    mov rdx, [rsp+0x48]
+    mov word [rdx+rax*2], 0
+    mov eax, TAG_CONVERT_TRUNCATED
+    add rsp, 0x88
     ret
-.finish_start:
-    mov word [r8], 0
+.convert_full:
+    mov ecx, [rsp+0x58]
+    mov edx, [rsp+0x5C]
+    mov r8, [rsp+0x40]
+    mov r9d, [rsp+0x50]
+    mov rax, [rsp+0x48]
+    mov [rsp+0x20], rax
+    mov eax, [rsp+0x54]
+    mov [rsp+0x28], eax
+    call [__imp_MultiByteToWideChar]
+    test eax, eax
+    jz .invalid_encoding
+    mov rdx, [rsp+0x48]
+    mov word [rdx+rax*2], 0
+    mov eax, TAG_CONVERT_OK
+    add rsp, 0x88
+    ret
+.truncated_empty:
+    mov eax, TAG_CONVERT_TRUNCATED
+    add rsp, 0x88
+    ret
+.empty:
+    mov eax, TAG_CONVERT_EMPTY
+    add rsp, 0x88
+    ret
+.embedded_nul:
+    mov eax, TAG_CONVERT_EMBEDDED_NUL
+    add rsp, 0x88
+    ret
+.invalid_encoding:
+    mov rdx, [rsp+0x48]
+    mov word [rdx], 0
+    mov eax, TAG_CONVERT_INVALID_ENCODING
+    add rsp, 0x88
+    ret
+.bad_argument:
+    mov eax, TAG_CONVERT_BAD_ARGUMENT
+    add rsp, 0x88
     ret
 
-; ecx=固定长度 ANSI 源, edx=长度, r8=目标
-tag_fixed_ansi:
+; ecx=代码页, rdx=NUL 结尾源, r8=目标, r9d=目标 WCHAR 容量（含 NUL）。
+; 返回 TAG_CONVERT_*。
+tag_mb_to_wide:
+    sub rsp, 0x48
+    test rdx, rdx
+    jz .bad_argument
+    mov [rsp+0x20], rcx
+    mov [rsp+0x28], rdx
+    mov [rsp+0x30], r8
+    mov [rsp+0x38], r9d
+    mov rax, rdx
+.scan:
+    cmp byte [rax], 0
+    je .scan_done
+    inc rax
+    jmp .scan
+.scan_done:
+    sub rax, rdx
+    mov r10d, eax
+    mov ecx, [rsp+0x20]
+    mov rdx, [rsp+0x28]
+    mov r8d, r10d
+    mov r9, [rsp+0x30]
+    mov r10d, [rsp+0x38]
+    call tag_mb_to_wide_common
+    add rsp, 0x48
+    ret
+.bad_argument:
+    mov eax, TAG_CONVERT_BAD_ARGUMENT
+    add rsp, 0x48
+    ret
+
+; ecx=代码页, rdx=源, r8d=源字节数, r9=目标, r10d=目标 WCHAR 容量（含 NUL）。
+; 返回 TAG_CONVERT_*；这是 Win64 四参数之外使用可破坏 r10 的模块内部约定。
+tag_mb_to_wide_len:
+    jmp tag_mb_to_wide_common
+
+; ecx=UTF-16 源, edx=字节数, r8=目标, r9d=编码（1=LE,2=BE）,
+; r10d=目标 WCHAR 容量（含 NUL）。返回 TAG_CONVERT_*。
+; 校验 BOM、奇数字节、嵌入 NUL 与代理项配对；截断不拆开代理对。
+tag_utf16_to_wide:
     sub rsp, 0x58
+    mov [rsp+0x20], rcx
+    mov [rsp+0x30], r8
+    mov [rsp+0x38], r10d
+    mov [rsp+0x40], edx
+    mov [rsp+0x44], r9d
+    test rcx, rcx
+    jz .bad_argument
+    test r8, r8
+    jz .bad_argument
+    test r10d, r10d
+    jz .bad_argument
+    test edx, edx
+    js .bad_argument
+    mov word [r8], 0
+    cmp r9d, 1
+    je .encoding_ok
+    cmp r9d, 2
+    jne .bad_argument
+.encoding_ok:
+    mov [rsp+0x3C], r9d          ; 1=LE, 2=BE
+    mov dword [rsp+0x40], edx
+    cmp edx, 2
+    jl .after_bom
+    cmp r9d, 1
+    jne .read_bom_be
+    movzx eax, word [rcx]
+    jmp .got_bom
+.read_bom_be:
+    movzx eax, byte [rcx]
+    shl eax, 8
+    movzx edx, byte [rcx+1]
+    or eax, edx
+.got_bom:
+    cmp eax, 0xFEFF
+    je .skip_bom
+    cmp eax, 0xFFFE
+    jne .after_bom
+    xor dword [rsp+0x3C], 3        ; 反向 BOM 同时切换到对应字节序
+.skip_bom:
+    add dword [rsp+0x20], 2
+    sub dword [rsp+0x40], 2
+.after_bom:
+    mov rax, [rsp+0x20]
+    mov [rsp+0x28], rax          ; 文本起点
+    mov dword [rsp+0x48], 0       ; 已校验 WCHAR 数
+.validate_loop:
+    cmp dword [rsp+0x40], 0
+    je .text_end_without_nul
+    cmp dword [rsp+0x40], 2
+    jl .invalid_encoding
+    mov r11, [rsp+0x20]
+    cmp dword [rsp+0x3C], 1
+    jne .validate_be
+    movzx eax, word [r11]
+    jmp .validate_got
+.validate_be:
+    movzx eax, byte [r11]
+    shl eax, 8
+    movzx edx, byte [r11+1]
+    or eax, edx
+.validate_got:
+    add qword [rsp+0x20], 2
+    sub dword [rsp+0x40], 2
+    test eax, eax
+    jz .validate_nul
+    cmp eax, 0xDBFF
+    jbe .validate_maybe_high
+    cmp eax, 0xDFFF
+    jbe .invalid_encoding
+    inc dword [rsp+0x48]
+    jmp .validate_loop
+.validate_maybe_high:
+    cmp eax, 0xD800
+    jb .validate_regular
+    cmp dword [rsp+0x40], 2
+    jl .invalid_encoding
+    mov r11, [rsp+0x20]
+    cmp dword [rsp+0x3C], 1
+    jne .validate_low_be
+    movzx eax, word [r11]
+    jmp .validate_low_got
+.validate_low_be:
+    movzx eax, byte [r11]
+    shl eax, 8
+    movzx edx, byte [r11+1]
+    or eax, edx
+.validate_low_got:
+    cmp eax, 0xDC00
+    jb .invalid_encoding
+    cmp eax, 0xDFFF
+    ja .invalid_encoding
+    add qword [rsp+0x20], 2
+    sub dword [rsp+0x40], 2
+    add dword [rsp+0x48], 2
+    jmp .validate_loop
+.validate_regular:
+    inc dword [rsp+0x48]
+    jmp .validate_loop
+.validate_nul:
+    ; NUL 后只允许零填充；若有实质内容则是嵌入 NUL，而不是正常终止。
+    mov r11, [rsp+0x20]
+    mov ecx, [rsp+0x40]
+.nul_tail:
+    test ecx, ecx
+    jz .text_end
+    cmp byte [r11], 0
+    jne .embedded_nul
+    inc r11
+    dec ecx
+    jmp .nul_tail
+.text_end:
+    cmp dword [rsp+0x48], 0
+    je .empty
+    mov rax, [rsp+0x20]
+    sub rax, [rsp+0x28]
+    sub rax, 2                    ; 不含终止 NUL 的文本字节数
+    mov [rsp+0x4C], eax
+    jmp .copy_prepare
+.text_end_without_nul:
+    cmp dword [rsp+0x48], 0
+    je .empty
+    mov rax, [rsp+0x20]
+    sub rax, [rsp+0x28]
+    mov [rsp+0x4C], eax
+.copy_prepare:
+    mov rax, [rsp+0x30]
+    mov [rsp+0x50], rax          ; 复制目标
+    mov r11, [rsp+0x28]          ; 复制源
+    mov ecx, [rsp+0x4C]          ; 剩余字节
+    xor edx, edx                 ; 已复制 WCHAR
+.copy_loop:
+    test ecx, ecx
+    jz .copy_done
+    mov eax, [rsp+0x38]
+    dec eax
+    cmp edx, eax
+    jae .copy_done
+    cmp dword [rsp+0x3C], 1
+    jne .copy_read_be
+    movzx eax, word [r11]
+    jmp .copy_got
+.copy_read_be:
+    movzx eax, byte [r11]
+    shl eax, 8
+    movzx r9d, byte [r11+1]
+    or eax, r9d
+.copy_got:
+    cmp eax, 0xD800
+    jb .copy_one
+    cmp eax, 0xDBFF
+    ja .copy_one
+    mov r9d, [rsp+0x38]
+    sub r9d, 2
+    cmp edx, r9d
+    jae .copy_done                ; 不为半个代理对留下孤立高代理项
+    mov r9, [rsp+0x50]
+    mov [r9+rdx*2], ax
+    inc edx
+    cmp dword [rsp+0x3C], 1
+    jne .copy_pair_be
+    movzx eax, word [r11+2]
+    jmp .copy_pair_got
+.copy_pair_be:
+    movzx eax, byte [r11+2]
+    shl eax, 8
+    movzx r10d, byte [r11+3]
+    or eax, r10d
+.copy_pair_got:
+    mov r9, [rsp+0x50]
+    mov [r9+rdx*2], ax
+    inc edx
+    add r11, 4
+    sub ecx, 4
+    jmp .copy_loop
+.copy_one:
+    mov r9, [rsp+0x50]
+    mov [r9+rdx*2], ax
+    inc edx
+    add r11, 2
+    sub ecx, 2
+    jmp .copy_loop
+.copy_done:
+    mov r9, [rsp+0x50]
+    mov word [r9+rdx*2], 0
+    cmp edx, [rsp+0x48]
+    jb .truncated
+    mov eax, TAG_CONVERT_OK
+    add rsp, 0x58
+    ret
+.truncated:
+    mov eax, TAG_CONVERT_TRUNCATED
+    add rsp, 0x58
+    ret
+.empty:
+    mov eax, TAG_CONVERT_EMPTY
+    add rsp, 0x58
+    ret
+.embedded_nul:
+    mov r8, [rsp+0x30]
+    mov word [r8], 0
+    mov eax, TAG_CONVERT_EMBEDDED_NUL
+    add rsp, 0x58
+    ret
+.invalid_encoding:
+    mov r8, [rsp+0x30]
+    mov word [r8], 0
+    mov eax, TAG_CONVERT_INVALID_ENCODING
+    add rsp, 0x58
+    ret
+.bad_argument:
+    mov eax, TAG_CONVERT_BAD_ARGUMENT
+    add rsp, 0x58
+    ret
+
+; ecx=固定长度 ANSI 源, edx=长度, r8=目标, r9d=目标容量。返回 TAG_CONVERT_*。
+tag_fixed_ansi:
+    sub rsp, 0x68
     mov [rsp+0x40], r8
     mov [rsp+0x48], rcx
     mov [rsp+0x50], edx
+    mov [rsp+0x58], r9d
     lea r9, [rsp+0x20]
     mov r10, [rsp+0x48]
     mov ecx, [rsp+0x50]
@@ -181,9 +533,9 @@ tag_fixed_ansi:
     lea rdx, [rsp+0x20]
     mov r8, [rsp+0x40]
     mov ecx, CP_ACP
-    mov r9d, TAG_TEXT_MAX_CHARS
+    mov r9d, [rsp+0x58]
     call tag_mb_to_wide
-    add rsp, 0x58
+    add rsp, 0x68
     ret
 
 ; rcx=TAG_ID3 指针, rdx=曲目记录
@@ -197,7 +549,12 @@ tag_parse_id3v1:
     mov edx, 30
     mov r8, [rsp+0x28]
     mov r8, [r8]
+    mov r9d, TAG_TITLE_CAPACITY_CHARS
     call tag_fixed_ansi
+    cmp eax, TAG_CONVERT_OK
+    je .artist
+    cmp eax, TAG_CONVERT_TRUNCATED   ; ID3v1 文本是显示字段，可接受有终止的前缀
+    je .artist                      ; 其余状态已清空目标，继续较低优先级流程
 .artist:
     mov rcx, [rsp+0x20]
     cmp byte [rcx+33], 0
@@ -206,7 +563,12 @@ tag_parse_id3v1:
     mov edx, 30
     mov r8, [rsp+0x28]
     mov r8, [r8+8]
+    mov r9d, TAG_ARTIST_CAPACITY_CHARS
     call tag_fixed_ansi
+    cmp eax, TAG_CONVERT_OK
+    je .album
+    cmp eax, TAG_CONVERT_TRUNCATED
+    je .album
 .album:
     mov rcx, [rsp+0x20]
     cmp byte [rcx+63], 0
@@ -215,7 +577,12 @@ tag_parse_id3v1:
     mov edx, 30
     mov r8, [rsp+0x28]
     mov r8, [r8+16]
+    mov r9d, TAG_ALBUM_CAPACITY_CHARS
     call tag_fixed_ansi
+    cmp eax, TAG_CONVERT_OK
+    je .done
+    cmp eax, TAG_CONVERT_TRUNCATED   ; 显示字段策略：接受带 NUL 的截断结果
+    je .done                       ; 其他状态已清空字段
 .done:
     add rsp, 0x38
     ret
@@ -292,21 +659,27 @@ tag_parse_list:
 .title:
     mov r8, [rsp+0x28]
     mov r8, [r8]
+    mov r9d, TAG_TITLE_CAPACITY_CHARS
     jmp .copy_value
 .artist:
     mov r8, [rsp+0x28]
     mov r8, [r8+8]
+    mov r9d, TAG_ARTIST_CAPACITY_CHARS
     jmp .copy_value
 .album:
     mov r8, [rsp+0x28]
     mov r8, [r8+16]
+    mov r9d, TAG_ALBUM_CAPACITY_CHARS
 .copy_value:
     mov rdx, [rsp+0x38]
     cmp byte [rdx], 0
     je .next_value
     mov ecx, [rsp+0x40]
-    mov r9d, TAG_TEXT_MAX_CHARS
     call tag_mb_to_wide
+    cmp eax, TAG_CONVERT_OK
+    je .next_value
+    cmp eax, TAG_CONVERT_TRUNCATED   ; 显示标签接受完整 UTF-16 前缀和终止符
+    je .next_value                  ; 空值/编码错误已清空字段，继续解析
     jmp .next_value
 .no_eq:
     inc r11
@@ -414,7 +787,7 @@ tag_parse_id3v2:
     push r13
     push r14
     push r15
-    sub rsp, 0x50
+    sub rsp, 0x60
     mov qword [rsp+0x28], 0
     mov r12, rcx
     mov r13, rdx
@@ -545,12 +918,15 @@ tag_parse_id3v2:
     jmp .free_advance
 .title:
     mov rsi, [r13]
+    mov dword [rsp+0x50], TAG_TITLE_CAPACITY_CHARS
     jmp .decode
 .artist:
     mov rsi, [r13+8]
+    mov dword [rsp+0x50], TAG_ARTIST_CAPACITY_CHARS
     jmp .decode
 .album:
     mov rsi, [r13+16]
+    mov dword [rsp+0x50], TAG_ALBUM_CAPACITY_CHARS
 .decode:
     mov r10d, [rsp+0x48]
     cmp r10d, 1
@@ -572,13 +948,23 @@ tag_parse_id3v2:
     mov ecx, 28591
     mov r8d, r10d
     mov r9, rsi
+    mov r10d, [rsp+0x50]
     call tag_mb_to_wide_len
+    cmp eax, TAG_CONVERT_OK
+    je .free_advance
+    cmp eax, TAG_CONVERT_TRUNCATED   ; 标签用于显示，截断结果仍可提交
+    je .free_advance                ; 其余状态已清空目标
     jmp .free_advance
 .utf8:
     mov ecx, CP_UTF8
     mov r8d, r10d
     mov r9, rsi
+    mov r10d, [rsp+0x50]
     call tag_mb_to_wide_len
+    cmp eax, TAG_CONVERT_OK
+    je .free_advance
+    cmp eax, TAG_CONVERT_TRUNCATED
+    je .free_advance
     jmp .free_advance
 .u16le:
     mov r11d, 1
@@ -590,7 +976,12 @@ tag_parse_id3v2:
     mov edx, r10d
     mov r8, rsi
     mov r9d, r11d
+    mov r10d, [rsp+0x50]
     call tag_utf16_to_wide
+    cmp eax, TAG_CONVERT_OK
+    je .free_advance
+    cmp eax, TAG_CONVERT_TRUNCATED   ; 显示字段允许截断；错误结果已清空
+    je .free_advance
 .free_advance:
     mov rcx, [rsp+0x40]
     test rcx, rcx
@@ -661,7 +1052,7 @@ tag_parse_id3v2:
     jz .done_ret
     call [__imp_GlobalFree]
 .done_ret:
-    add rsp, 0x50
+    add rsp, 0x60
     pop r15
     pop r14
     pop r13

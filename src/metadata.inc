@@ -13,9 +13,13 @@ META_OFF_COVER      equ 1560
 META_RECORD_BYTES   equ 2080
 META_TOTAL_BYTES    equ META_HEADER_BYTES + MAX_TRACKS*META_RECORD_BYTES
 
+; F-11 阶段7：独立侧存的常量与实现。旧 metadata.dat v2 布局不变。
+%include "metadata_identity_constants.inc"
+%include "metadata_identity.inc"
+
 section .bss
 g_meta_buf          resb META_TOTAL_BYTES
-g_meta_path         resb 1040
+g_meta_path         resb MEDIA_PATH_CAPACITY_CHARS*2
 g_meta_orig_title   resq MAX_TRACKS
 g_meta_orig_artist  resq MAX_TRACKS
 g_meta_orig_album   resq MAX_TRACKS
@@ -31,9 +35,15 @@ metadata_build_path:
     lea rcx, [rel g_meta_path]
     lea rdx, [rel g_path_buf]
     call path_copy
+    test eax, eax
+    jz .fail
     lea rcx, [rel g_meta_path]
     lea rdx, [rel s_metadata_file]
     call path_append
+    add rsp, 0x28
+    ret
+.fail:
+    xor eax, eax
     add rsp, 0x28
     ret
 
@@ -132,7 +142,14 @@ metadata_apply:
 
 metadata_load:
     sub rsp, 0x68
+    ; Win64 ABI：RSI/RDI 为非易失寄存器，迁移分支的 rep movsq/rep stosq 会改写它们
+    mov [rsp+0x50], rsi
+    mov [rsp+0x58], rdi
+    mov dword [rsp+0x48], 0
+    mov dword [rsp+0x60], 0
     call metadata_build_path
+    test eax, eax
+    jz .apply
     lea rcx, [rel g_meta_path]
     mov edx, 0x80000000
     mov r8d, 1
@@ -176,6 +193,7 @@ metadata_load:
     ; 修复 F-22：v2 必须覆盖 16 + 256×2080 字节
     cmp dword [rsp+0x48], META_TOTAL_BYTES
     jb .invalid
+    mov dword [rsp+0x60], 1
     jmp .apply
 .migrate_v1:
     ; v1：旧 44 条记录中导入曲目位于 12..43，前移到 0..31，尾部清零
@@ -249,14 +267,20 @@ metadata_load:
 .zero_ok:
     test ecx, ecx
     jz .apply
-    push rdi
     lea rdi, [rel g_meta_buf]
     xor eax, eax
     cld
     rep stosq
-    pop rdi
 .apply:
+    ; 侧存先独立验完整。仅在旧 v2 完整、同代、摘要和全部槽映射同时有效时，
+    ; metadata_identity_load 才会整份重排；否则 g_meta_buf 保持旧槽结果。
+    lea rcx, [rel g_meta_buf]
+    mov edx, [rsp+0x48]
+    mov r8d, [rsp+0x60]
+    call metadata_identity_load
     call metadata_apply
+    mov rsi, [rsp+0x50]
+    mov rdi, [rsp+0x58]
     add rsp, 0x68
     ret
 
@@ -268,10 +292,25 @@ metadata_save:
     mov dword [rax+8], 0
     mov dword [rax+12], 0
     call metadata_build_path
+    test eax, eax
+    jz .save_failed
     lea rcx, [rel g_meta_path]
     lea rdx, [rel g_meta_buf]
     mov r8d, META_TOTAL_BYTES
     call write_file_atomic
+    test eax, eax
+    jz .save_failed
+    ; 顺序固定为旧 DAT 成功后再提交侧存。普通保存的既有成功值独立保存并
+    ; 原样返回，侧存被封锁、无 ID 或 I/O 失败都不把普通保存改成失败。
+    mov [rsp+0x20], eax
+    lea rcx, [rel g_meta_buf]
+    mov edx, META_TOTAL_BYTES
+    call metadata_identity_save
+    mov eax, [rsp+0x20]
+    jmp .saved
+.save_failed:
+    call notify_save_failure
+.saved:
     add rsp, 0x68
     ret
 
@@ -308,4 +347,3 @@ metadata_clear_imported:
     add rsp, 0x30
     pop rdi
     ret
-

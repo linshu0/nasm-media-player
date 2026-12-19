@@ -22,12 +22,12 @@ g_btn_random_x      resd 1
 g_btn_playall_x     resd 1
 g_btn_sort_x        resd 1
 g_tracks            resb MAX_TRACKS*72
-g_import_title      resb MAX_IMPORTS*520
-g_import_artist     resb MAX_IMPORTS*520
-g_import_album      resb MAX_IMPORTS*520
-g_import_path       resb MAX_IMPORTS*1040
+g_import_title      resb MAX_IMPORTS*(TAG_TITLE_CAPACITY_CHARS*2)
+g_import_artist     resb MAX_IMPORTS*(TAG_ARTIST_CAPACITY_CHARS*2)
+g_import_album      resb MAX_IMPORTS*(TAG_ALBUM_CAPACITY_CHARS*2)
+g_import_path       resb MAX_IMPORTS*(MEDIA_PATH_CAPACITY_CHARS*2)
 g_open_path         resb 32768
-g_plugin_path       resb 1040
+g_plugin_path       resb MEDIA_PATH_CAPACITY_CHARS*2
 g_ofn               resb 152
 g_count_buf         resb 64
 g_nav_buf           resb 32
@@ -189,21 +189,31 @@ bass_init:
     lea rcx, [rel g_plugin_path]
     lea rdx, [rel g_path_buf]
     call path_copy
+    test eax, eax
+    jz .skip_bassflac
     lea rcx, [rel g_plugin_path]
     lea rdx, [rel s_bassflac_dll]
     call path_append
+    test eax, eax
+    jz .skip_bassflac
     lea rcx, [rel g_plugin_path]
     mov edx, 0x80000000
     call [rel g_pBASS_PluginLoad]
+.skip_bassflac:
     lea rcx, [rel g_plugin_path]
     lea rdx, [rel g_path_buf]
     call path_copy
+    test eax, eax
+    jz .skip_aac
     lea rcx, [rel g_plugin_path]
     lea rdx, [rel s_bass_aac_dll]
     call path_append
+    test eax, eax
+    jz .skip_aac
     lea rcx, [rel g_plugin_path]
     mov edx, 0x80000000
     call [rel g_pBASS_PluginLoad]
+.skip_aac:
     call effects_init
     mov dword [rel g_bass_fail_stage], 4
     jmp .done
@@ -439,33 +449,75 @@ track_selected:
     add rsp, 0x28
     ret
 
-; rcx = source path, rdx = destination title; copy base name
+; rcx=源路径, rdx=目标标题, r8d=目标 WCHAR 容量（含 NUL）。文件名是显示字段，
+; 超长时保留完整 UTF-16 前缀并返回 TAG_CONVERT_TRUNCATED，禁止写越界。
 copy_basename:
-    mov rax, rcx
+    test rdx, rdx
+    jz .bad_argument
+    test r8d, r8d
+    jz .bad_argument
+    mov word [rdx], 0
+    test rcx, rcx
+    jz .bad_argument
+    mov r10d, r8d                 ; 容量
+    mov r9, rdx                   ; 写指针（用于计算已写数）
     mov r8, rcx
+    mov r11, r8                   ; 当前候选文件名起点（最后一个分隔符之后）
 .scan:
-    movzx r9d, word [rax]
-    test r9d, r9d
+    movzx eax, word [r8]
+    test eax, eax
     jz .copy
-    cmp r9w, 0x5C
+    cmp ax, 0x5C
     je .sep
-    cmp r9w, 0x2F
+    cmp ax, 0x2F
     je .sep
-    add rax, 2
+    add r8, 2
     jmp .scan
 .sep:
-    add rax, 2
-    mov r8, rax
+    add r8, 2
+    mov r11, r8                   ; 记住最后一个分隔符后的文件名起点
     jmp .scan
 .copy:
-    mov r9, r8
+    mov r8, r11                   ; 扫描结束 R8 指向 NUL，必须回到文件名起点再复制
+    xor eax, eax
 .loop:
-    mov ax, [r9]
-    mov [rdx], ax
-    add r9, 2
-    add rdx, 2
-    test ax, ax
-    jnz .loop
+    movzx r11d, word [r8+rax*2]
+    test r11d, r11d
+    jz .finished
+    mov ecx, r10d
+    dec ecx
+    cmp eax, ecx
+    jae .truncated
+    ; 若下一个码元是高代理项，容量只够一个码元时在它之前截断。
+    cmp r11d, 0xD800
+    jb .store
+    cmp r11d, 0xDBFF
+    ja .store
+    lea ecx, [eax+2]
+    mov r11d, r10d
+    dec r11d
+    cmp ecx, r11d
+    ja .truncated
+.store:
+    movzx r11d, word [r8+rax*2]
+    mov [r9+rax*2], r11w
+    inc eax
+    jmp .loop
+.finished:
+    test eax, eax
+    jz .empty
+    mov word [r9+rax*2], 0
+    mov eax, TAG_CONVERT_OK
+    ret
+.truncated:
+    mov word [r9+rax*2], 0
+    mov eax, TAG_CONVERT_TRUNCATED
+    ret
+.empty:
+    mov eax, TAG_CONVERT_EMPTY
+    ret
+.bad_argument:
+    mov eax, TAG_CONVERT_BAD_ARGUMENT
     ret
 
 open_audio_dialog:
@@ -560,10 +612,10 @@ pick_cover_for_track:
     call open_image_dialog
     test eax, eax
     jz .done
-    ; 修复 R2/F-07：封面路径持久化字段仅 260 字符，超限时明确拒绝
+    ; 封面路径受既有磁盘字段容量约束，超限时明确拒绝
     lea rcx, [rel g_open_path]
     call [__imp_lstrlenW]
-    cmp eax, 259
+    cmp eax, MEDIA_STORED_PATH_CAPACITY_CHARS-1
     jg .too_long
     mov ecx, [rsp+0x20]
     call metadata_record_for_index
@@ -644,6 +696,11 @@ handle_dropfiles:
 import_audio_path:
     sub rsp, 0x98
     mov [rsp+0x28], rcx
+    call media_path_fits_storage
+    test eax, eax
+    jz .path_reject
+    ; F-19 集成修复：RCX 是 Win64 易失参数，上面的检查调用不保证保留它。
+    mov rcx, [rsp+0x28]
     call find_track_by_path
     cmp eax, 0
     jl .check_count
@@ -727,31 +784,33 @@ import_audio_path:
     mov eax, [rel g_track_count]
     mov [rsp+0x3C], eax
     sub eax, TRACK_COUNT
-    imul eax, eax, 1040
+    imul eax, eax, MEDIA_PATH_CAPACITY_CHARS*2
     lea rdx, [rel g_import_path]
     add rdx, rax
     mov [rsp+0x50], rdx
     mov eax, [rsp+0x3C]
     sub eax, TRACK_COUNT
-    imul eax, eax, 520
+    imul eax, eax, TAG_TITLE_CAPACITY_CHARS*2
     lea rdx, [rel g_import_title]
     add rdx, rax
     mov [rsp+0x48], rdx
     mov eax, [rsp+0x3C]
     sub eax, TRACK_COUNT
-    imul eax, eax, 520
+    imul eax, eax, TAG_ARTIST_CAPACITY_CHARS*2
     lea rdx, [rel g_import_artist]
     add rdx, rax
     mov [rsp+0x58], rdx
     mov eax, [rsp+0x3C]
     sub eax, TRACK_COUNT
-    imul eax, eax, 520
+    imul eax, eax, TAG_ALBUM_CAPACITY_CHARS*2
     lea rdx, [rel g_import_album]
     add rdx, rax
     mov [rsp+0x60], rdx
     mov rcx, [rsp+0x50]
     mov rdx, [rsp+0x28]
     call path_copy
+    test eax, eax
+    jz .stored_path_fail
     mov rax, [rsp+0x48]
     mov word [rax], 0
     mov rax, [rsp+0x58]
@@ -783,6 +842,16 @@ import_audio_path:
     mov rcx, [rsp+0x50]
     mov [rax+64], rcx
     inc dword [rel g_track_count]
+    ; 新槽已带完整路径且 COUNT 已计入，随后挂稳定 ID，不改变旧 TRACK 布局。
+    mov ecx, [rsp+0x3C]
+    mov rdx, [rsp+0x40]
+    mov rdx, [rdx+64]
+    call identity_runtime_assign
+    ; 手动单首立即尽力保存；批量路径只记 dirty，由 finish_batch_import 批尾一次保存。
+    cmp dword [rel g_import_silent], 0
+    jne .identity_assign_done
+    call identity_runtime_flush
+.identity_assign_done:
     mov ecx, [rsp+0x30]
     mov rdx, [rsp+0x40]
     call read_tags_for_stream
@@ -791,7 +860,12 @@ import_audio_path:
     jne .title_ok
     mov rcx, [rsp+0x28]
     mov rdx, rax
+    mov r8d, TAG_TITLE_CAPACITY_CHARS
     call copy_basename
+    cmp eax, TAG_CONVERT_OK
+    je .title_ok
+    cmp eax, TAG_CONVERT_TRUNCATED     ; 文件名只作显示，允许带 NUL 的前缀
+    je .title_ok                       ; 其他结果保留已终止的空标题
 .title_ok:
     mov rax, [rsp+0x58]
     cmp word [rax], 0
@@ -872,6 +946,21 @@ import_audio_path:
     call fade_start_in
     call save_library
     call invalidate_window
+    jmp .done
+.stored_path_fail:
+    ; 正常已在打开流前由 media_path_fits_storage 拒绝；仍检查复制结果，
+    ; 防止未来调用点变更后保留无路径曲目或泄漏临时流。
+    mov ecx, [rsp+0x30]
+    call [rel g_pBASS_StreamFree]
+    jmp .path_reject
+.path_reject:
+    cmp dword [rel g_import_silent], 0
+    jne .done
+    xor ecx, ecx
+    lea rdx, [rel s_import_error]
+    lea r8, [rel s_app_name]
+    xor r9d, r9d
+    call [__imp_MessageBoxW]
 .done:
     add rsp, 0x98
     ret
@@ -1209,7 +1298,7 @@ media_stop:
 ; rcx=目标路径, rdx=缓冲, r8d=字节数；成功 eax=1
 ; ============================================================
 section .bss
-g_atomic_path resb 1040
+g_atomic_path resb MEDIA_PATH_CAPACITY_CHARS*2
 g_queue_dirty resd 1
 g_queue_dirty_ticks resd 1
 g_sel_brush resq 1
@@ -1218,6 +1307,11 @@ g_sel_pen resq 1
 section .data
 s_tmp_suffix:
     dw '.', 't', 'm', 'p', 0
+s_save_failed:
+    dw 0x4FDD, 0x5B58, 0x5931, 0x8D25, 0xFF1A, 0x65E0, 0x6CD5, 0x5199, 0x5165, 0x6570, 0x636E, 0x6587
+    dw 0x4EF6, 0x3002, 0x8BF7, 0x68C0, 0x67E5, 0x78C1, 0x76D8, 0x7A7A, 0x95F4, 0x3001, 0x5199, 0x5165
+    dw 0x6743, 0x9650, 0x6216, 0x6587, 0x4EF6, 0x662F, 0x5426, 0x88AB, 0x5360, 0x7528, 0x3002, 0x5F53
+    dw 0x524D, 0x66F4, 0x6539, 0x5C1A, 0x672A, 0x4FDD, 0x5B58, 0x5230, 0x78C1, 0x76D8, 0x3002, 0
 
 section .text
 write_file_atomic:
@@ -1291,4 +1385,17 @@ write_file_atomic:
 .fail:
     xor eax, eax
     add rsp, 0x68
+    ret
+
+; 保存失败的交互提示。仅在调用者已判定 write_file_atomic 失败时调用，
+; 保留失败返回约定 eax=0；不修改底层原子写算法或其它全局状态。
+notify_save_failure:
+    sub rsp, 0x28
+    xor ecx, ecx
+    lea rdx, [rel s_save_failed]
+    lea r8, [rel s_app_name]
+    mov r9d, 0x30
+    call [__imp_MessageBoxW]
+    xor eax, eax
+    add rsp, 0x28
     ret

@@ -33,10 +33,10 @@ g_set_search_head_mask resd 1
 g_desktop_lyrics_enabled resd 1
 g_eq_custom_pos resd 3
 g_settings_font_mode resd 1
-g_custom_font_path resb 1040
+g_custom_font_path resb MEDIA_PATH_CAPACITY_CHARS*2
 g_start_maximized resd 1
 g_prev_view resd 1
-g_settings_path resb 1040
+g_settings_path resb MEDIA_PATH_CAPACITY_CHARS*2
 g_settings_buf resb 1024
 g_settings_count_buf resb 96
 g_set_theme_rect resb 16
@@ -103,9 +103,15 @@ settings_build_path:
     lea rcx, [rel g_settings_path]
     lea rdx, [rel g_path_buf]
     call path_copy
+    test eax, eax
+    jz .fail
     lea rcx, [rel g_settings_path]
     lea rdx, [rel s_settings_file]
     call path_append
+    add rsp, 0x28
+    ret
+.fail:
+    xor eax, eax
     add rsp, 0x28
     ret
 
@@ -205,6 +211,7 @@ settings_terms_match:
 
 settings_save:
     sub rsp, 0x68
+    mov dword [rel g_settings_identity_save_status], SETTINGS_IDS_SAVE_UNUSED
     lea rdx, [rel g_settings_buf]
     mov dword [rdx], 0x54544553
     mov dword [rdx+4], 9
@@ -279,18 +286,36 @@ settings_save:
     lea rcx, [rel g_settings_buf]
     add rcx, 148
     lea rdx, [rel g_custom_font_path]
-    mov r8d, 260
+    mov r8d, MEDIA_STORED_PATH_CAPACITY_CHARS
     call [__imp_lstrcpynW]
     call settings_build_path
+    test eax, eax
+    jz .save_failed
     lea rcx, [rel g_settings_path]
     lea rdx, [rel g_settings_buf]
     mov r8d, 668
     call write_file_atomic
+    test eax, eax
+    jz .save_failed
+    ; 旧设置先完成原子提交。侧存是补充索引，缺失稳定 ID、I/O 失败或被
+    ; 损坏/未来版本封锁时只记录状态，不改变 settings_save 的成功返回。
+    call settings_identity_discard_pending
+    lea rcx, [rel g_settings_buf]
+    mov edx, 668
+    call settings_identity_save
+    mov eax, 1
+    jmp .saved
+.save_failed:
+    call notify_save_failure
+.saved:
     add rsp, 0x68
     ret
 
 settings_load:
     sub rsp, 0x68
+    mov dword [rsp+0x48], 0
+    mov dword [rsp+0x50], 0
+    mov dword [rsp+0x54], 0
     mov dword [rel g_settings_theme], 0
     mov dword [rel g_settings_hotkeys], 1
     mov dword [rel g_settings_seek_step], 10
@@ -324,6 +349,8 @@ settings_load:
     mov dword [rel g_row_h], 42
     mov dword [rel g_row_pad], 0
     call settings_build_path
+    test eax, eax
+    jz .done
     lea rcx, [rel g_settings_path]
     mov edx, 0x80000000
     mov r8d, 1
@@ -336,8 +363,20 @@ settings_load:
     cmp rax, rdx
     je .done
     mov [rsp+0x40], rax
-    mov dword [rsp+0x48], 0
+    ; 侧存只认磁盘上的精确 v9/668 对象；旧版短文件仍沿原兼容路径读取。
     mov rcx, rax
+    lea rdx, [rsp+0x58]
+    call [__imp_GetFileSize]
+    cmp eax, -1
+    je .size_checked
+    cmp eax, 668
+    jne .size_checked
+    cmp dword [rsp+0x58], 0
+    jne .size_checked
+    mov dword [rsp+0x54], 1
+.size_checked:
+    mov dword [rsp+0x48], 0
+    mov rcx, [rsp+0x40]
     lea rdx, [rel g_settings_buf]
     mov r8d, 668
     lea r9, [rsp+0x48]
@@ -372,6 +411,12 @@ settings_load:
     je .version_ok
     cmp eax, 9
     jne .done
+    ; 只有本次确实完整读到 668 字节 v9，旧设置摘要才有资格解释侧存。
+    cmp dword [rsp+0x54], 0
+    je .version_ok
+    cmp dword [rsp+0x48], 668
+    jne .version_ok
+    mov dword [rsp+0x50], 1
 .version_ok:
     cmp dword [rsp+0x4C], 8
     jb .font_load_done
@@ -385,7 +430,7 @@ settings_load:
     mov [rel g_settings_font_mode], eax
     lea rcx, [rel g_custom_font_path]
     add rdx, 148
-    mov r8d, 260
+    mov r8d, MEDIA_STORED_PATH_CAPACITY_CHARS
     call [__imp_lstrcpynW]
     lea rdx, [rel g_settings_buf]
 .font_load_done:
@@ -607,6 +652,10 @@ settings_load:
     ja .done
     mov [rel g_eq_custom_pos+8], eax
 .done:
+    lea rcx, [rel g_settings_buf]
+    mov edx, [rsp+0x48]
+    mov r8d, [rsp+0x50]
+    call settings_identity_load
     add rsp, 0x68
     ret
 .read_fail:
@@ -786,6 +835,7 @@ settings_restore_window:
     ret
 
 settings_capture_playback:
+    call settings_identity_discard_pending
     mov eax, [rel g_current]
     mov [rel g_settings_last_track], eax
     mov eax, [rel g_pos_tenths]
@@ -794,6 +844,7 @@ settings_capture_playback:
 
 settings_restore_playback:
     sub rsp, 0x38
+    call settings_identity_apply_pending
     cmp dword [rel g_settings_resume], 0
     je .done
     mov eax, [rel g_settings_last_track]

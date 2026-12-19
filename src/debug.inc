@@ -2,7 +2,7 @@
 ; 开发期状态导出：仅由隐藏 WM_COMMAND 0x1F00 触发
 ; ============================================================
 section .bss
-g_state_path resb 1040
+g_state_path resb MEDIA_PATH_CAPACITY_CHARS*2
 g_state_buf resb 2560
 g_dbg_last_hotkey resd 1
 g_dbg_hotkey_count resd 1
@@ -210,9 +210,13 @@ debug_dump_state:
     lea rcx, [rel g_state_path]
     lea rdx, [rel g_path_buf]
     call path_copy
+    test eax, eax
+    jz .done
     lea rcx, [rel g_state_path]
     lea rdx, [rel s_state_file]
     call path_append
+    test eax, eax
+    jz .done
     lea rcx, [rel g_state_path]
     mov edx, 0x40000000
     xor r8d, r8d

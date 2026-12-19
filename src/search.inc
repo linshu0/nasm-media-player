@@ -4,7 +4,7 @@
 SEARCH_HISTORY_MAGIC      equ 0x48435253
 SEARCH_HISTORY_VERSION    equ 1
 SEARCH_HISTORY_MAX        equ 8
-SEARCH_HISTORY_STRIDE     equ 128
+SEARCH_HISTORY_STRIDE     equ SEARCH_HISTORY_TERM_CAPACITY_CHARS*2
 SEARCH_HISTORY_FILE_BYTES equ 1040
 GCS_COMPSTR   equ 0x0008
 GCS_RESULTSTR equ 0x0800
@@ -12,10 +12,10 @@ GCS_RESULTSTR equ 0x0800
 section .bss
 g_search_active resd 1
 g_search_len    resd 1
-g_search_text   resb 256
+g_search_text   resb SEARCH_TERM_CAPACITY_CHARS*2
 g_ime_comp      resb 512
 g_search_display resb 1024
-g_search_history_path resb 1040
+g_search_history_path resb MEDIA_PATH_CAPACITY_CHARS*2
 g_search_history_buf resb 1040
 
 section .text
@@ -173,8 +173,8 @@ search_char:
     jbe .char_low
     jmp .char_regular
 .char_high:
-    ; 高位代理项需要为低位代理项预留 1 个码元（上限 63）
-    cmp dword [rel g_search_len], 62
+    ; 高位代理项需要为低位代理项和 NUL 预留 2 个码元
+    cmp dword [rel g_search_len], SEARCH_TERM_CAPACITY_CHARS-2
     jge .done
     jmp .char_regular
 .char_low:
@@ -189,7 +189,7 @@ search_char:
     cmp eax, 0xDBFF
     ja .done
 .char_regular:
-    cmp dword [rel g_search_len], 63
+    cmp dword [rel g_search_len], SEARCH_TERM_CAPACITY_CHARS-1
     jge .done
     mov eax, [rel g_search_len]
     lea rdx, [rel g_search_text]
@@ -468,9 +468,15 @@ search_history_build_path:
     lea rcx, [rel g_search_history_path]
     lea rdx, [rel g_path_buf]
     call path_copy
+    test eax, eax
+    jz .fail
     lea rcx, [rel g_search_history_path]
     lea rdx, [rel s_search_history_file]
     call path_append
+    add rsp, 0x28
+    ret
+.fail:
+    xor eax, eax
     add rsp, 0x28
     ret
 
@@ -498,6 +504,8 @@ search_history_load:
     mov dword [rax+4], SEARCH_HISTORY_VERSION
     mov dword [rax+8], 0
     call search_history_build_path
+    test eax, eax
+    jz .done
     lea rcx, [rel g_search_history_path]
     mov edx, 0x80000000
     mov r8d, 1
@@ -567,10 +575,16 @@ search_history_load:
 search_history_save:
     sub rsp, 0x28
     call search_history_build_path
+    test eax, eax
+    jz .path_failed
     lea rcx, [rel g_search_history_path]
     lea rdx, [rel g_search_history_buf]
     mov r8d, SEARCH_HISTORY_FILE_BYTES
     call write_file_atomic
+    add rsp, 0x28
+    ret
+.path_failed:
+    xor eax, eax
     add rsp, 0x28
     ret
 
@@ -656,7 +670,7 @@ search_history_add:
 .insert:
     lea rcx, [rel g_search_history_buf+16]
     mov rdx, [rsp+0x20]
-    mov r8d, 64
+    mov r8d, SEARCH_HISTORY_TERM_CAPACITY_CHARS
     call [__imp_lstrcpynW]
     call search_history_save
 .done:

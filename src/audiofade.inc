@@ -1,5 +1,5 @@
 ; ============================================================
-; 播放淡入淡出：20ms 定时器驱动音量系数
+; 播放淡入淡出：由 mediaplayer.asm 的唯一 Timer owner 以 20 ms 驱动
 ; ============================================================
 section .bss
 g_fade_enabled       resd 1
@@ -7,48 +7,16 @@ g_fade_active        resd 1
 g_fade_target        resd 1
 g_fade_vol           resd 1
 g_fade_pause_pending resd 1
-g_fade_timer_on      resd 1
 
 section .text
 
-fade_kill_timer:
-    sub rsp, 0x28
-    cmp dword [rel g_fade_timer_on], 0
-    je .done
-    mov rcx, [rel g_hwnd]
-    test rcx, rcx
-    jz .clear
-    mov edx, 2
-    call [__imp_KillTimer]
-.clear:
-    mov dword [rel g_fade_timer_on], 0
-.done:
-    add rsp, 0x28
-    ret
-
-fade_start_timer:
-    sub rsp, 0x28
-    cmp dword [rel g_fade_timer_on], 0
-    jne .done
-    mov rcx, [rel g_hwnd]
-    test rcx, rcx
-    jz .done
-    mov edx, 2
-    mov r8d, 20
-    xor r9d, r9d
-    call [__imp_SetTimer]
-    mov dword [rel g_fade_timer_on], 1
-.done:
-    add rsp, 0x28
-    ret
-
 fade_reset:
     sub rsp, 0x28
-    call fade_kill_timer
     mov dword [rel g_fade_active], 0
     mov dword [rel g_fade_target], 100
     mov dword [rel g_fade_vol], 100
     mov dword [rel g_fade_pause_pending], 0
+    call timer_sync
     add rsp, 0x28
     ret
 
@@ -101,19 +69,18 @@ fade_start_in:
     cmp dword [rel g_fade_vol], 100
     jge .at_full
     mov dword [rel g_fade_active], 1
-    call fade_start_timer
     call fade_apply_volume
     jmp .done
 .no_fade:
     mov dword [rel g_fade_vol], 100
     mov dword [rel g_fade_active], 0
-    call fade_kill_timer
     call fade_apply_volume
     jmp .done
 .at_full:
     mov dword [rel g_fade_active], 0
     call fade_apply_volume
 .done:
+    call timer_sync
     add rsp, 0x28
     ret
 
@@ -133,22 +100,21 @@ fade_start_out:
     cmp dword [rel g_fade_vol], 0
     jle .pause_now
     mov dword [rel g_fade_active], 1
-    call fade_start_timer
     call fade_apply_volume
     jmp .done
 .pause_now:
     mov dword [rel g_fade_pause_pending], 0
     mov dword [rel g_fade_active], 0
-    call fade_kill_timer
     mov ecx, [rel g_bass_stream]
     test ecx, ecx
     jz .done
     call [rel g_pBASS_ChannelPause]
 .done:
+    call timer_sync
     add rsp, 0x28
     ret
 
-on_fade_timer:
+on_fade_tick:
     sub rsp, 0x28
     cmp dword [rel g_fade_active], 0
     je .stop
@@ -186,10 +152,10 @@ on_fade_timer:
     mov dword [rel g_fade_pause_pending], 0
 .finish:
     mov dword [rel g_fade_active], 0
-    call fade_kill_timer
+    call timer_sync
     jmp .done
 .stop:
-    call fade_kill_timer
+    call timer_sync
 .done:
     add rsp, 0x28
     ret

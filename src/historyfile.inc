@@ -2,24 +2,50 @@
 ; 播放历史持久化（history.dat，最多 64 条曲目索引）
 ; ============================================================
 section .bss
-g_history_path resb 1040
+g_history_path resb MEDIA_PATH_CAPACITY_CHARS*2
 g_history_buf resb 268
 
 section .text
+
+global history_build_path, history_save_file, history_save_file_no_notify, history_load_file
+global g_history_path, g_history_buf
 
 history_build_path:
     sub rsp, 0x28
     lea rcx, [rel g_history_path]
     lea rdx, [rel g_path_buf]
     call path_copy
+    test eax, eax
+    jz .fail
     lea rcx, [rel g_history_path]
     lea rdx, [rel s_history_file]
     call path_append
     add rsp, 0x28
     ret
+.fail:
+    xor eax, eax
+    add rsp, 0x28
+    ret
 
 history_save_file:
+    sub rsp, 0x28
+    call history_save_file_no_notify
+    test eax, eax
+    jnz .done
+    call notify_save_failure
+    xor eax, eax
+.done:
+    add rsp, 0x28
+    ret
+
+; 无弹窗事务核心。旧 history 与侧存都成功才清 dirty；任一步失败返回 0，
+; 保留当前内存历史和可重试状态。
+history_save_file_no_notify:
     sub rsp, 0x68
+    mov dword [rel g_history_identity_save_status], 0
+    mov ecx, [rel g_history_count]
+    cmp ecx, HISTORY_IDS_MAX_ITEMS
+    ja .save_failed
     lea rdx, [rel g_history_buf]
     mov dword [rdx], 0x54534948
     mov dword [rdx+4], 2
@@ -39,16 +65,63 @@ history_save_file:
     add eax, 12
     mov [rsp+0x4C], eax
     call history_build_path
+    test eax, eax
+    jz .save_failed
+    ; 损坏身份册/受保护历史侧存时保留旧 history.dat 正常保存；不覆盖侧存。
+    cmp dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_READY
+    jne .legacy_write
+    call history_identity_build_path
+    test eax, eax
+    jz .save_failed
+    cmp dword [rel g_history_identity_save_blocked], 0
+    jne .legacy_write
+    lea rcx, [rel g_history_identity_descriptor]
+    lea rdx, [rel g_history_buf]
+    mov r8d, [rsp+0x4c]
+    call ordered_identity_build_buffer
+    test eax, eax
+    jz .save_failed
+    mov [rsp+0x50], eax
+
+    ; 旧格式先落盘，保存成功后再写绑定其完整字节摘要的稳定 ID 序列。
     lea rcx, [rel g_history_path]
     lea rdx, [rel g_history_buf]
     mov r8d, [rsp+0x4C]
     call write_file_atomic
+    test eax, eax
+    jz .save_failed
+    lea rcx, [rel g_history_identity_path]
+    lea rdx, [rel g_history_identity_buf]
+    mov r8d, [rsp+0x50]
+    call write_file_atomic
+    test eax, eax
+    jz .save_failed
+    mov dword [rel g_history_identity_save_status], 1
+    mov dword [rel g_history_dirty], 0
+    mov eax, 1
+    jmp .done
+.legacy_write:
+    lea rcx, [rel g_history_path]
+    lea rdx, [rel g_history_buf]
+    mov r8d, [rsp+0x4C]
+    call write_file_atomic
+    test eax, eax
+    jz .save_failed
+    mov dword [rel g_history_dirty], 0
+    mov eax, 1
+    jmp .done
+.save_failed:
+    mov dword [rel g_history_dirty], 1
+    xor eax, eax
+.done:
     add rsp, 0x68
     ret
 
 history_load_file:
     sub rsp, 0x68
     call history_build_path
+    test eax, eax
+    jz .not_found
     lea rcx, [rel g_history_path]
     mov edx, 0x80000000
     mov r8d, 1
@@ -122,6 +195,31 @@ history_load_file:
     jmp .load_loop
 .loaded:
     mov [rel g_history_count], r8d
+    call history_identity_build_path
+    test eax, eax
+    jz .side_path_failed
+    lea rcx, [rel g_history_identity_path]
+    lea rdx, [rel g_history_buf]
+    mov r8d, [rsp+0x48]
+    lea r9, [rel g_history_identity_descriptor]
+    call ordered_identity_load
+    test eax, eax
+    jz .loaded_done
+    lea r10, [rel g_history_identity_output]
+    mov ecx, [r10+HISTORY_IDS_MAX_ITEMS*4]
+    mov [rel g_history_count], ecx
+    lea r9, [rel g_history_order]
+    xor edx, edx
+.side_copy:
+    cmp edx, ecx
+    jge .loaded_done
+    mov eax, [r10+rdx*4]
+    mov [r9+rdx*4], eax
+    inc edx
+    jmp .side_copy
+.side_path_failed:
+    mov dword [rel g_history_identity_load_status], ORDERED_IDS_STATUS_PATH
+.loaded_done:
     mov eax, 1
     add rsp, 0x68
     ret

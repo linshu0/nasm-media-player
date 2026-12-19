@@ -2,8 +2,8 @@
 ; 文件夹导入
 ; ============================================================
 section .bss
-g_folder_display resb 1040
-g_folder_path    resb 1040
+g_folder_display resb MEDIA_PATH_CAPACITY_CHARS*2
+g_folder_path    resb MEDIA_PATH_CAPACITY_CHARS*2
 g_folder_depth   resd 1
 
 FOLDER_MAX_DEPTH equ 32
@@ -13,12 +13,15 @@ w_star dw 0x002A, 0
 
 section .text
 
-; rcx=目标（至少 1040 字节），rdx=父路径，r8=子项；自动补反斜杠
+; rcx=目标（MEDIA_PATH_CAPACITY_CHARS 个 WCHAR），rdx=父路径，r8=子项；
+; 自动补反斜杠。返回 eax=1 完整构造，0 表示超长/无效且不得继续使用目标。
 build_child_path:
     sub rsp, 0x38
     mov [rsp+0x20], rcx
     mov [rsp+0x28], r8
     call path_copy
+    test eax, eax
+    jz .fail
     mov rcx, [rsp+0x20]
     call [__imp_lstrlenW]
     test eax, eax
@@ -32,10 +35,21 @@ build_child_path:
     mov rcx, [rsp+0x20]
     lea rdx, [rel w_backslash]
     call path_append
+    test eax, eax
+    jz .fail
 .append_name:
     mov rcx, [rsp+0x20]
     mov rdx, [rsp+0x28]
     call path_append
+    test eax, eax
+    jz .fail
+    mov eax, 1
+    add rsp, 0x38
+    ret
+.fail:
+    mov rcx, [rsp+0x20]
+    mov word [rcx], 0
+    xor eax, eax
     add rsp, 0x38
     ret
 
@@ -50,10 +64,15 @@ folder_import_recursive:
     ret
 .depth_ok:
     mov [rsp+0x20], rcx
+    call media_path_fits_storage
+    test eax, eax
+    jz .done
     lea rcx, [rsp+0x40]
     mov rdx, [rsp+0x20]
     lea r8, [rel w_star]
     call build_child_path
+    test eax, eax
+    jz .done
     lea rcx, [rsp+0x40]
     lea rdx, [rsp+0x460]
     call [__imp_FindFirstFileW]
@@ -79,6 +98,8 @@ folder_import_recursive:
     mov rdx, [rsp+0x20]
     lea r8, [rsp+0x460+44]
     call build_child_path
+    test eax, eax
+    jz .next
     mov eax, [rsp+0x460]
     test eax, 0x10
     jz .file

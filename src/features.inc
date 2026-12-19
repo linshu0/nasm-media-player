@@ -90,6 +90,17 @@ CMD_FONT_HARMONY equ 0x123D
 CMD_FONT_SYSTEM equ 0x123E
 CMD_FONT_CUSTOM equ 0x123F
 
+; F-11 阶段3：隔离集成夹具需要配置进程内队列/路径夹具；不改变接口行为。
+global queue_save_file, queue_save_file_no_notify
+global queue_load_file, queue_build_path, write_file_atomic
+global g_queue_count, g_queue_order, g_queue_buf, g_queue_path, g_queue_dirty
+global g_track_count, g_path_buf
+global custom_sync, custom_save_file, custom_save_file_no_notify, custom_build_path
+global custom_flush_dirty, g_custom_order, g_custom_count, g_custom_buf, g_custom_path
+global g_custom_dirty
+global history_init, history_clear, history_clear_no_notify, history_record_current
+global g_history_order, g_history_count, g_history_dirty
+
 section .bss
 g_view          resd 1
 g_view_count    resd 1
@@ -97,14 +108,16 @@ g_view_title    resq 1
 g_view_order    resd MAX_TRACKS
 g_queue_count   resd 1
 g_queue_order   resd MAX_TRACKS
-g_queue_path    resb 1040
+g_queue_path    resb MEDIA_PATH_CAPACITY_CHARS*2
 g_queue_buf     resb 16 + MAX_TRACKS*4
 g_custom_order  resd MAX_TRACKS
 g_custom_count  resd 1
-g_custom_path   resb 1040
+g_custom_path   resb MEDIA_PATH_CAPACITY_CHARS*2
 g_custom_buf    resb 16 + MAX_TRACKS*4
+g_custom_dirty  resd 1
 g_history_count resd 1
 g_history_order resd 64
+g_history_dirty resd 1
 g_sort_mode     resd 1
 g_sort_desc     resd 1
 g_media_hotkeys_ok resd 1
@@ -170,13 +183,32 @@ queue_build_path:
     lea rcx, [rel g_queue_path]
     lea rdx, [rel g_path_buf]
     call path_copy
+    test eax, eax
+    jz .fail
     lea rcx, [rel g_queue_path]
     lea rdx, [rel s_queue_file]
     call path_append
     add rsp, 0x28
     ret
+.fail:
+    xor eax, eax
+    add rsp, 0x28
+    ret
 
 queue_save_file:
+    sub rsp, 0x28
+    call queue_save_file_no_notify
+    test eax, eax
+    jnz .done
+    call notify_save_failure
+    xor eax, eax
+.done:
+    add rsp, 0x28
+    ret
+
+; 与生产保存相同的事务核心，但不触发错误对话框，供隔离失败测试直接断言。
+; 返回 eax=1 表示两侧均已原子写入并提交 dirty；0 时不清 dirty。
+queue_save_file_no_notify:
     sub rsp, 0x68
     lea rax, [rel g_queue_buf]
     mov dword [rax], 0x55455551
@@ -202,21 +234,48 @@ queue_save_file:
     add eax, 16
     mov [rsp+0x48], eax
     call queue_build_path
+    test eax, eax
+    jz .save_failed
+    ; 身份册损坏/不可用或队列侧存受保护时，仍允许旧 queue.dat 按旧槽号
+    ; 正常保存；仅跳过稳定 ID 侧存，绝不覆盖损坏/未知侧存。
+    cmp dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_READY
+    jne .legacy_write
+    cmp dword [rel g_queue_identity_save_blocked], 0
+    jne .legacy_write
+    ; 先提交绑定新旧队列摘要的侧存，再提交旧队列。侧存失败时旧文件保持
+    ; 原样；旧写失败时，新侧存摘要不与原旧文件配对，加载会回退。
+    call queue_identity_build_path
+    test eax, eax
+    jz .save_failed
+    lea rcx, [rel g_queue_identity_path]
+    lea rdx, [rel g_queue_buf]
+    mov r8d, [rsp+0x48]
+    call queue_identity_save_to_file
+    test eax, eax
+    jz .save_failed
+.legacy_write:
     lea rcx, [rel g_queue_path]
     lea rdx, [rel g_queue_buf]
     mov r8d, [rsp+0x48]
     call write_file_atomic
     test eax, eax
-    jz .done
+    jz .save_failed
     mov dword [rel g_queue_dirty], 0
+    mov eax, 1
+    jmp .done
 .done:
     add rsp, 0x68
     ret
+.save_failed:
+    xor eax, eax
+    jmp .done
 
 queue_load_file:
     sub rsp, 0x78
     mov dword [rel g_queue_count], 0
     call queue_build_path
+    test eax, eax
+    jz .fail
     lea rcx, [rel g_queue_path]
     mov edx, 0x80000000
     mov r8d, 1
@@ -304,6 +363,33 @@ queue_load_file:
 .done_ok:
     mov eax, [rsp+0x28]
     mov [rel g_queue_count], eax
+    ; 旧格式结果已经完整建立。只有有效、同代、配对且全部 ID 可解析的
+    ; 侧存才整体替换；任何失败都原样保留上面的旧槽号结果。
+    call queue_identity_build_path
+    test eax, eax
+    jz .side_path_failed
+    lea rcx, [rel g_queue_identity_path]
+    lea rdx, [rel g_queue_buf]
+    mov r8d, [rsp+0x48]
+    lea r9, [rel g_queue_identity_output]
+    call queue_identity_load
+    test eax, eax
+    jz .side_done
+    lea r10, [rel g_queue_identity_output]
+    mov ecx, [r10+MAX_TRACKS*4]
+    mov [rel g_queue_count], ecx
+    lea r9, [rel g_queue_order]
+    xor edx, edx
+.side_copy:
+    cmp edx, ecx
+    jge .side_done
+    mov eax, [r10+rdx*4]
+    mov [r9+rdx*4], eax
+    inc edx
+    jmp .side_copy
+.side_path_failed:
+    mov dword [rel g_queue_identity_load_status], QUEUE_IDS_STATUS_PATH
+.side_done:
     mov eax, 1
     add rsp, 0x78
     ret
@@ -330,18 +416,40 @@ custom_build_path:
     lea rcx, [rel g_custom_path]
     lea rdx, [rel g_path_buf]
     call path_copy
+    test eax, eax
+    jz .fail
     lea rcx, [rel g_custom_path]
     lea rdx, [rel s_custom_order_file]
     call path_append
     add rsp, 0x28
     ret
+.fail:
+    xor eax, eax
+    add rsp, 0x28
+    ret
 
 custom_save_file:
+    sub rsp, 0x28
+    call custom_save_file_no_notify
+    test eax, eax
+    jnz .done
+    call notify_save_failure
+    xor eax, eax
+.done:
+    add rsp, 0x28
+    ret
+
+; 与生产保存相同的事务核心，但不弹窗。旧 custom 与侧存都成功才清 dirty；
+; 任一步失败返回 0，保留当前内存顺序并把 dirty 留为 1。
+custom_save_file_no_notify:
     sub rsp, 0x68
+    mov dword [rel g_custom_identity_save_status], 0
+    mov ecx, [rel g_custom_count]
+    cmp ecx, MAX_TRACKS
+    ja .save_failed
     lea rax, [rel g_custom_buf]
     mov dword [rax], 0x5244524F
     mov dword [rax+4], 2
-    mov ecx, [rel g_custom_count]
     mov [rax+8], ecx
     mov dword [rax+12], 0
     xor edx, edx
@@ -361,16 +469,79 @@ custom_save_file:
     add eax, 16
     mov [rsp+0x48], eax
     call custom_build_path
+    test eax, eax
+    jz .save_failed
+    ; 无可用稳定身份时退化为旧 custom_order.dat（旧槽号）；损坏/未知侧存
+    ; 不覆盖。旧 DAT 原子写成功即可清 dirty 并返回成功，避免阻断正常使用。
+    cmp dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_READY
+    jne .legacy_write
+    call custom_identity_build_path
+    test eax, eax
+    jz .save_failed
+    cmp dword [rel g_custom_identity_save_blocked], 0
+    jne .legacy_write
+
+    ; 侧存先完整构建。只有全部槽位都有唯一稳定 ID 才进入落盘阶段。
+    lea rcx, [rel g_custom_identity_descriptor]
+    lea rdx, [rel g_custom_buf]
+    mov r8d, [rsp+0x48]
+    call ordered_identity_build_buffer
+    test eax, eax
+    jz .save_failed
+    mov [rsp+0x4c], eax
+
+    ; 按旧 custom 到侧存的顺序提交。旧文件失败时侧存保持原样；侧存失败时
+    ; 新旧文件的摘要不会与新侧存相配，重载会回退旧槽号，dirty 留待重试。
     lea rcx, [rel g_custom_path]
     lea rdx, [rel g_custom_buf]
     mov r8d, [rsp+0x48]
     call write_file_atomic
+    test eax, eax
+    jz .save_failed
+    lea rcx, [rel g_custom_identity_path]
+    lea rdx, [rel g_custom_identity_buf]
+    mov r8d, [rsp+0x4c]
+    call write_file_atomic
+    test eax, eax
+    jz .save_failed
+    mov dword [rel g_custom_identity_save_status], 1
+    mov dword [rel g_custom_dirty], 0
+    mov eax, 1
+    jmp .done
+.legacy_write:
+    lea rcx, [rel g_custom_path]
+    lea rdx, [rel g_custom_buf]
+    mov r8d, [rsp+0x48]
+    call write_file_atomic
+    test eax, eax
+    jz .save_failed
+    mov dword [rel g_custom_dirty], 0
+    mov eax, 1
+    jmp .done
+.save_failed:
+    mov dword [rel g_custom_dirty], 1
+    xor eax, eax
+.done:
     add rsp, 0x68
+    ret
+
+custom_flush_dirty:
+    sub rsp, 0x28
+    cmp dword [rel g_custom_dirty], 0
+    je .clean
+    call custom_save_file
+    add rsp, 0x28
+    ret
+.clean:
+    mov eax, 1
+    add rsp, 0x28
     ret
 
 custom_sync:
     sub rsp, 0x88
     call custom_build_path
+    test eax, eax
+    jz .path_failed
     lea rcx, [rel g_custom_path]
     mov edx, 0x80000000
     mov r8d, 1
@@ -427,7 +598,7 @@ custom_sync:
 .copy_saved:
     mov eax, [rsp+0x2C]
     cmp eax, [rsp+0x24]
-    jge .append_all
+    jge .prepare_side
     lea rdx, [rel g_custom_buf]
     mov ecx, [rdx+rax*4+16]
     ; v1 旧文件含 12 首演示曲目偏移
@@ -455,9 +626,38 @@ custom_sync:
 .next_saved:
     inc dword [rsp+0x2C]
     jmp .copy_saved
+.prepare_side:
+    ; 旧格式已经解析完毕；有效侧存只在此时整体改写已保存前缀。随后仍按
+    ; 原语义追加新导入曲目，避免侧存条数少于当前库时丢掉新增项。
+    call custom_identity_build_path
+    test eax, eax
+    jz .side_path_failed
+    lea rcx, [rel g_custom_identity_path]
+    lea rdx, [rel g_custom_buf]
+    mov r8d, [rsp+0x48]
+    lea r9, [rel g_custom_identity_descriptor]
+    call ordered_identity_load
+    test eax, eax
+    jz .append_all
+    lea r10, [rel g_custom_identity_output]
+    mov ecx, [r10+MAX_TRACKS*4]
+    mov [rsp+0x28], ecx
+    lea r9, [rel g_custom_order]
+    xor edx, edx
+.side_copy:
+    cmp edx, ecx
+    jge .append_all
+    mov eax, [r10+rdx*4]
+    mov [r9+rdx*4], eax
+    inc edx
+    jmp .side_copy
+.side_path_failed:
+    mov dword [rel g_custom_identity_load_status], ORDERED_IDS_STATUS_PATH
+    jmp .append_all
 .read_fail:
     mov rcx, [rsp+0x40]
     call [__imp_CloseHandle]
+    jmp .init_order
 .init_order:
     mov dword [rsp+0x28], 0
 .append_all:
@@ -486,7 +686,18 @@ custom_sync:
 .finished:
     mov eax, [rsp+0x28]
     mov [rel g_custom_count], eax
+    mov dword [rel g_custom_dirty], 1
+    cmp dword [rel g_custom_identity_save_blocked], 0
+    jne .save_blocked
     call custom_save_file
+    add rsp, 0x88
+    ret
+.save_blocked:
+    xor eax, eax
+    add rsp, 0x88
+    ret
+.path_failed:
+    xor eax, eax
     add rsp, 0x88
     ret
 
@@ -532,6 +743,7 @@ custom_move_track:
     mov r10d, [r8+rcx*4]
     mov [r8+rax*4], r10d
     mov [r8+rcx*4], edx
+    mov dword [rel g_custom_dirty], 1
     call custom_save_file
     cmp dword [rel g_sort_mode], 6
     jne .redraw
@@ -687,15 +899,64 @@ history_init:
 
 history_clear:
     sub rsp, 0x28
-    mov dword [rel g_history_count], 0
+    call history_clear_no_notify
+    test eax, eax
+    jz .failed
     cmp dword [rel g_view], VIEW_HISTORY
     jne .redraw
     call rebuild_view
     call layout_update
 .redraw:
     call invalidate_window
-    call history_save_file
+    mov eax, 1
     add rsp, 0x28
+    ret
+.failed:
+    call notify_save_failure
+    xor eax, eax
+    add rsp, 0x28
+    ret
+
+; 清空事务核心：先保留内存前像，旧 history 与侧存都提交成功后才承认清空。
+; 任一步失败恢复原历史并保留 dirty，供后续保存重试；不弹窗。
+history_clear_no_notify:
+    sub rsp, 0x128
+    mov eax, [rel g_history_count]
+    mov [rsp+0x120], eax
+    xor ecx, ecx
+    lea r8, [rel g_history_order]
+.snapshot_loop:
+    cmp ecx, eax
+    jge .snapshot_done
+    mov edx, [r8+rcx*4]
+    mov [rsp+rcx*4+0x20], edx
+    inc ecx
+    jmp .snapshot_loop
+.snapshot_done:
+    mov dword [rel g_history_count], 0
+    mov dword [rel g_history_dirty], 1
+    call history_save_file_no_notify
+    test eax, eax
+    jz .failed
+    mov eax, 1
+    add rsp, 0x128
+    ret
+.failed:
+    mov eax, [rsp+0x120]
+    mov [rel g_history_count], eax
+    xor ecx, ecx
+    lea r8, [rel g_history_order]
+.restore_loop:
+    cmp ecx, eax
+    jge .restore_done
+    mov edx, [rsp+rcx*4+0x20]
+    mov [r8+rcx*4], edx
+    inc ecx
+    jmp .restore_loop
+.restore_done:
+    mov dword [rel g_history_dirty], 1
+    xor eax, eax
+    add rsp, 0x128
     ret
 
 ; 把当前曲目移到历史最前面；重复调用保持幂等
@@ -703,13 +964,13 @@ history_record_current:
     sub rsp, 0x28
     mov eax, [rel g_current]
     cmp eax, TRACK_COUNT
-    jl .done
+    jl .unchanged
     mov ecx, [rel g_history_count]
     lea rdx, [rel g_history_order]
     test ecx, ecx
     jz .insert_new
     cmp dword [rdx], eax
-    je .done
+    je .already_first
     xor r8d, r8d
 .find:
     cmp r8d, ecx
@@ -751,10 +1012,23 @@ history_record_current:
     mov [rdx], eax
     inc ecx
     mov [rel g_history_count], ecx
+    mov dword [rel g_history_dirty], 1
     cmp dword [rel g_view], VIEW_HISTORY
-    jne .done
+    jne .save
     call rebuild_view
     call invalidate_window
+.save:
+    call history_save_file
+    add rsp, 0x28
+    ret
+.already_first:
+    cmp dword [rel g_history_dirty], 0
+    je .unchanged
+    call history_save_file
+    add rsp, 0x28
+    ret
+.unchanged:
+    mov eax, 1
 .done:
     add rsp, 0x28
     ret

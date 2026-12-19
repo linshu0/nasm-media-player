@@ -1,16 +1,20 @@
 ; ============================================================
 ; 歌词：lyrics.dat (UTF-16 LRC 文本) + 当前曲目解析缓存
 ; ============================================================
-LYRIC_RAW_BYTES     equ 4096
+; 4096 字节是既有 lyrics.dat 每曲槽位；256 WCHAR 是运行期显示行容量。
+LYRIC_RAW_BYTES     equ LYRIC_PERSISTENT_SLOT_BYTES
 LYRIC_RAW_BYTES_OLD equ 8192
 LYRIC_TOTAL_BYTES   equ 16 + MAX_TRACKS*LYRIC_RAW_BYTES
 LYRIC_MAX_LINES     equ 64
-LYRIC_LINE_CHARS    equ 256
+LYRIC_LINE_CHARS    equ LYRIC_DISPLAY_LINE_CAPACITY_CHARS
 LYRIC_LINE_STRIDE   equ 512
+
+; 稳定归属侧存是歌词补充索引；旧 v3 文件仍是唯一歌词载荷。
+%include "lyrics_identity.inc"
 
 section .bss
 g_lyrics_buf        resb LYRIC_TOTAL_BYTES
-g_lyrics_path       resb 1040
+g_lyrics_path       resb MEDIA_PATH_CAPACITY_CHARS*2
 g_lrc_count         resd 1
 g_lrc_custom        resd 1
 g_lrc_loaded        resd 1
@@ -25,9 +29,15 @@ lyrics_build_path:
     lea rcx, [rel g_lyrics_path]
     lea rdx, [rel g_path_buf]
     call path_copy
+    test eax, eax
+    jz .fail
     lea rcx, [rel g_lyrics_path]
     lea rdx, [rel s_lyrics_file]
     call path_append
+    add rsp, 0x28
+    ret
+.fail:
+    xor eax, eax
     add rsp, 0x28
     ret
 
@@ -47,7 +57,10 @@ lyrics_load:
     push rsi
     sub rsp, 0x78
     mov qword [rsp+0x38], 0
+    mov dword [rsp+0x60], 0          ; 仅精确完整的磁盘 v3 可解释侧存
     call lyrics_build_path
+    test eax, eax
+    jz .done
     lea rcx, [rel g_lyrics_path]
     mov edx, 0x80000000
     mov r8d, 1
@@ -197,6 +210,7 @@ lyrics_load:
     ; 修复 F-22：v3 必须覆盖完整 256×4096 字节记录区
     cmp dword [rsp+0x48], LYRIC_TOTAL_BYTES-16
     jb .invalid_closed
+    mov dword [rsp+0x60], 1
     jmp .done
 .v1_read_fail:
     mov rcx, [rsp+0x38]
@@ -217,6 +231,12 @@ lyrics_load:
     cld
     rep stosq
 .done:
+    ; 先保留旧文件解析结果；侧存在临时域完成整域重排，失败时原槽结果不变。
+    lea rcx, [rel g_lyrics_buf]
+    mov edx, LYRIC_TOTAL_BYTES
+    mov r8d, [rsp+0x60]
+    call lyrics_identity_load
+    ; g_lrc_loaded/g_lrc_dirty 只是解析缓存标记，不是持久化 dirty。
     mov dword [rel g_lrc_loaded], -1
     mov dword [rel g_lrc_dirty], 1
     add rsp, 0x78
@@ -232,10 +252,24 @@ lyrics_save:
     mov dword [rax+8], 0
     mov dword [rax+12], 0
     call lyrics_build_path
+    test eax, eax
+    jz .save_failed
     lea rcx, [rel g_lyrics_path]
     lea rdx, [rel g_lyrics_buf]
     mov r8d, LYRIC_TOTAL_BYTES
     call write_file_atomic
+    test eax, eax
+    jnz .saved
+.save_failed:
+    call notify_save_failure
+    jmp .done
+.saved:
+    ; 旧 DATA 成功后只补充稳定归属快照；侧存失败不改变普通保存的成功语义。
+    lea rcx, [rel g_lyrics_buf]
+    mov edx, LYRIC_TOTAL_BYTES
+    call lyrics_identity_save
+    mov eax, 1
+.done:
     add rsp, 0x68
     ret
 
@@ -266,7 +300,7 @@ lyrics_clear_imported:
 parse_lrc_time_span:
     mov r8, rcx
     mov r9, rdx
-    xor r11d, r11d
+    xor r11, r11
     xor r10d, r10d
 .min_loop:
     cmp r8, r9
@@ -277,8 +311,11 @@ parse_lrc_time_span:
     cmp eax, '9'
     ja .min_end
     sub eax, '0'
-    imul r11d, r11d, 10
-    add r11d, eax
+    movzx rax, al
+    imul r11, r11, 10
+    add r11, rax
+    cmp r11, 0x7fffffff
+    ja .invalid
     inc r10d
     add r8, 2
     jmp .min_loop
@@ -290,7 +327,7 @@ parse_lrc_time_span:
     cmp word [r8], ':'
     jne .invalid
     add r8, 2
-    xor ecx, ecx
+    xor rcx, rcx
     xor r10d, r10d
 .sec_loop:
     cmp r8, r9
@@ -301,17 +338,24 @@ parse_lrc_time_span:
     cmp eax, '9'
     ja .sec_end
     sub eax, '0'
-    imul ecx, ecx, 10
-    add ecx, eax
+    movzx rax, al
+    imul rcx, rcx, 10
+    add rcx, rax
+    cmp rcx, 0x7fffffff
+    ja .invalid
     inc r10d
     add r8, 2
     jmp .sec_loop
 .sec_end:
     test r10d, r10d
     jz .invalid
-    imul r11d, r11d, 60
-    add r11d, ecx
-    imul r11d, r11d, 10
+    imul r11, r11, 60
+    add r11, rcx
+    ; 返回值是 0.1 秒的有符号 32 位值。先判断乘 10 前的整数部分，
+    ; 避免畸形长数字回绕成正时间后被 lrc_parse 当作有效标签。
+    cmp r11, 214748364
+    ja .invalid
+    imul r11, r11, 10
     mov eax, r11d
     cmp r8, r9
     jae .ok
@@ -331,6 +375,8 @@ parse_lrc_time_span:
     ja .ok
     sub edx, '0'
     add eax, edx
+    cmp eax, 0x7fffffff
+    ja .invalid
 .ok:
     ret
 .invalid:

@@ -49,9 +49,13 @@ effects_init:
     lea rcx, [rel g_plugin_path]
     lea rdx, [rel g_path_buf]
     call path_copy
+    test eax, eax
+    jz .done
     lea rcx, [rel g_plugin_path]
     lea rdx, [rel s_bass_fx_dll]
     call path_append
+    test eax, eax
+    jz .done
     lea rcx, [rel g_plugin_path]
     call [__imp_LoadLibraryW]
     test rax, rax

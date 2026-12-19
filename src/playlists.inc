@@ -3,9 +3,13 @@
 ; ============================================================
 PLAYLIST_REC_SIZE_V1 equ 388
 PLAYLIST_REC_SIZE_V2 equ 908
-PLAYLIST_COVER_BYTES equ 520
+PLAYLIST_COVER_BYTES equ MEDIA_STORED_PATH_CAPACITY_CHARS*2
 PLAYLIST_VERSION equ 3
 PLAYLISTS_BUF_BYTES equ 12 + MAX_USER_PLAYLISTS*PLAYLIST_REC_SIZE_V2
+
+global playlists_save, playlists_load, playlists_drop_removed_tracks
+global g_user_playlist_count, g_user_playlist_counts, g_user_playlist_tracks
+global g_user_playlist_names, g_user_playlist_covers
 
 section .bss
 g_user_playlist_count resd 1
@@ -13,7 +17,7 @@ g_user_playlist_counts resd MAX_USER_PLAYLISTS
 g_user_playlist_names resb MAX_USER_PLAYLISTS*128
 g_user_playlist_covers resb MAX_USER_PLAYLISTS*PLAYLIST_COVER_BYTES
 g_user_playlist_tracks resd MAX_USER_PLAYLISTS*64
-g_playlists_path resb 1040
+g_playlists_path resb MEDIA_PATH_CAPACITY_CHARS*2
 g_playlists_buf resb PLAYLISTS_BUF_BYTES
 
 section .data
@@ -31,9 +35,15 @@ build_playlists_path:
     lea rcx, [rel g_playlists_path]
     lea rdx, [rel g_path_buf]
     call path_copy
+    test eax, eax
+    jz .fail
     lea rcx, [rel g_playlists_path]
     lea rdx, [rel s_playlists_file]
     call path_append
+    add rsp, 0x28
+    ret
+.fail:
+    xor eax, eax
     add rsp, 0x28
     ret
 
@@ -77,6 +87,7 @@ playlists_save:
     push rdi
     push rsi
     sub rsp, 0x68
+    mov dword [rel g_playlist_identity_dirty], 1
     lea rax, [rel g_playlists_buf]
     mov dword [rax], 0x4C50504D
     mov dword [rax+4], PLAYLIST_VERSION
@@ -123,10 +134,23 @@ playlists_save:
     add eax, 12
     mov [rsp+0x48], eax
     call build_playlists_path
+    test eax, eax
+    jz .save_failed
     lea rcx, [rel g_playlists_path]
     lea rdx, [rel g_playlists_buf]
     mov r8d, [rsp+0x48]
     call write_file_atomic
+    test eax, eax
+    jnz .legacy_written
+.save_failed:
+    call notify_save_failure
+    jmp .done
+.legacy_written:
+    ; 旧 v3 已原子落盘后才更新配对侧存。侧存失败返回 0、保留 dirty，
+    ; 新旧摘要不匹配时，残留侧存下次不会被采用。
+    lea rcx, [rel g_playlists_buf]
+    mov edx, [rsp+0x48]
+    call playlist_identity_save
 .done:
     add rsp, 0x68
     pop rsi
@@ -144,6 +168,8 @@ playlists_load:
     cld
     rep stosd
     call build_playlists_path
+    test eax, eax
+    jz .no_file
     lea rcx, [rel g_playlists_path]
     mov edx, 0x80000000
     mov r8d, 1
@@ -157,14 +183,25 @@ playlists_load:
     je .no_file
     mov [rsp+0x40], rax
     mov dword [rsp+0x48], 0
-    mov rcx, rax
+    mov rcx, [rsp+0x40]
+    xor edx, edx
+    call [__imp_GetFileSize]
+    cmp eax, -1
+    je .read_fail
+    cmp eax, PLAYLISTS_BUF_BYTES
+    ja .read_fail
+    mov [rsp+0x50], eax
+    mov rcx, [rsp+0x40]
     lea rdx, [rel g_playlists_buf]
-    mov r8d, PLAYLISTS_BUF_BYTES
+    mov r8d, [rsp+0x50]
     lea r9, [rsp+0x48]
     mov qword [rsp+0x20], 0
     call [__imp_ReadFile]
     test eax, eax
     jz .read_fail
+    mov eax, [rsp+0x48]
+    cmp eax, [rsp+0x50]
+    jne .read_fail
     mov rcx, [rsp+0x40]
     call [__imp_CloseHandle]
     mov eax, [rsp+0x48]
@@ -288,11 +325,35 @@ playlists_load:
     inc ecx
     jmp .migrate_loop
 .migrated:
+    ; v3 先保持旧文件的成员数/顺序；只有确认侧存不存在时，才沿用原有
+    ; 越界过滤语义。侧存存在但不可用时保留原位，避免静默丢项/重排。
+    cmp dword [rsp+0x38], 3
+    jae .record_next
     mov ecx, [rsp+0x54]
     call playlist_compact
+.record_next:
     inc dword [rsp+0x54]
     jmp .record_loop
 .done:
+    ; 先完整解析旧格式；侧存只可在整份验证成功后覆盖成员与计数。
+    lea rcx, [rel g_playlists_buf]
+    mov edx, [rsp+0x50]
+    call playlist_identity_load
+    test eax, eax
+    jnz .load_done
+    cmp dword [rsp+0x38], 3
+    jb .load_done
+    cmp dword [rel g_playlist_identity_load_status], PLAYLIST_IDS_LOAD_ABSENT
+    jne .load_done
+    mov dword [rsp+0x54], 0
+.legacy_compact_loop:
+    mov ecx, [rsp+0x54]
+    cmp ecx, [rel g_user_playlist_count]
+    jge .load_done
+    call playlist_compact
+    inc dword [rsp+0x54]
+    jmp .legacy_compact_loop
+.load_done:
     add rsp, 0x68
     pop rsi
     pop rdi
@@ -302,6 +363,10 @@ playlists_load:
     call [__imp_CloseHandle]
 .no_file:
     mov dword [rel g_user_playlist_count], 0
+    ; 没有可用旧文件时不采用侧存，但仍检查它以保留损坏/未来版本写封锁。
+    xor ecx, ecx
+    xor edx, edx
+    call playlist_identity_load
     add rsp, 0x68
     pop rsi
     pop rdi
@@ -466,17 +531,17 @@ playlist_pick_cover:
     call open_image_dialog
     test eax, eax
     jz .done
-    ; 修复 R2/F-07：持久化字段仅 260 字符，超限时明确拒绝而不是静默截断
+    ; 自定义封面路径受既有磁盘字段容量约束，超限时明确拒绝
     lea rcx, [rel g_open_path]
     call [__imp_lstrlenW]
-    cmp eax, 259
+    cmp eax, MEDIA_STORED_PATH_CAPACITY_CHARS-1
     jg .too_long
     mov eax, [rsp+0x20]
     imul eax, eax, PLAYLIST_COVER_BYTES
     lea rcx, [rel g_user_playlist_covers]
     add rcx, rax
     lea rdx, [rel g_open_path]
-    mov r8d, 260
+    mov r8d, MEDIA_STORED_PATH_CAPACITY_CHARS
     call [__imp_lstrcpynW]
     mov ecx, [rsp+0x20]
     call playlist_cover_dispose_index
