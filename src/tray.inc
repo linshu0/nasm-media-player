@@ -4,12 +4,31 @@
 section .bss
 g_nid           resb 1000
 g_tray_added    resd 1
+g_tray_sleep_text resb 256
 
 section .data
 s_tray_hide_title:
     dw 0x5A92, 0x4F53, 0x64AD, 0x653E, 0x5668, 0
 s_tray_hide_info:
     dw 0x5DF2, 0x6700, 0x5C0F, 0x5316, 0x5230, 0x6258, 0x76D8, 0xFF0C, 0x70B9, 0x51FB, 0x6258, 0x76D8, 0x56FE, 0x6807, 0x53EF, 0x6062, 0x590D, 0x64AD, 0x653E, 0x5668, 0
+s_tray_sleep_title:
+    dw 0x7761, 0x7720, 0x5B9A, 0x65F6, 0x0000
+s_tray_sleep_remaining:
+    dw 0x7761, 0x7720, 0x5B9A, 0x65F6, 0xFF1A, 0x0025, 0x0075, 0x0020, 0x79D2, 0x540E, 0x505C, 0x6B62, 0x0000
+s_tray_sleep_track_end_status:
+    dw 0x7761, 0x7720, 0x5B9A, 0x65F6, 0xFF1A, 0x672C, 0x66F2, 0x7ED3, 0x675F, 0x540E, 0x505C, 0x6B62, 0x0000
+s_tray_sleep_off_status:
+    dw 0x7761, 0x7720, 0x5B9A, 0x65F6, 0xFF1A, 0x5173, 0x95ED, 0x0000
+s_tray_sleep_cancel:
+    dw 0x53D6, 0x6D88, 0x7761, 0x7720, 0x5B9A, 0x65F6, 0x0000
+s_tray_sleep_15:
+    dw 0x0031, 0x0035, 0x0020, 0x5206, 0x949F, 0x0000
+s_tray_sleep_30:
+    dw 0x0033, 0x0030, 0x0020, 0x5206, 0x949F, 0x0000
+s_tray_sleep_60:
+    dw 0x0036, 0x0030, 0x0020, 0x5206, 0x949F, 0x0000
+s_tray_sleep_track_end:
+    dw 0x672C, 0x66F2, 0x7ED3, 0x675F, 0x540E, 0x505C, 0x6B62, 0x0000
 
 section .text
 
@@ -108,6 +127,13 @@ hide_to_tray:
     add rsp, 0x28
     ret
 
+; ecx = GetCursorPos 的 BOOL 返回；统一为 0/1，供隔离测试直接调用。
+tray_cursor_ok:
+    test ecx, ecx
+    setnz al
+    movzx eax, al
+    ret
+
 ; ecx = 托盘回调鼠标消息
 tray_callback:
     sub rsp, 0x58
@@ -121,43 +147,149 @@ tray_callback:
     test rax, rax
     jz .done
     mov [rsp+0x30], rax
+    mov qword [rsp+0x40], 0
     mov rcx, rax
     xor edx, edx
     mov r8d, CMD_TRAY_SHOW
     lea r9, [rel s_tray_show]
     call [__imp_AppendMenuW]
+    test eax, eax
+    jz .destroy_menu
+    ; 睡眠定时子菜单：预置值只影响本次运行，状态行每次展开时按墙钟刷新。
+    call [__imp_CreatePopupMenu]
+    mov [rsp+0x40], rax
+    test rax, rax
+    jz .sleep_submenu_done
+    call [__imp_GetTickCount64]
+    mov [rsp+0x48], rax
+    call sleep_timer_get_mode
+    mov [rsp+0x50], eax
+    test eax, SLEEP_TIMER_MODE_TIMED
+    jz .sleep_status_no_timed
+    mov rdx, [rsp+0x48]
+    call sleep_timer_remaining_seconds
+    lea rcx, [rel g_tray_sleep_text]
+    lea rdx, [rel s_tray_sleep_remaining]
+    mov r8d, eax
+    call [__imp_wsprintfW]
+    jmp .sleep_status_ready
+.sleep_status_no_timed:
+    lea rcx, [rel g_tray_sleep_text]
+    lea rdx, [rel s_tray_sleep_off_status]
+    test dword [rsp+0x50], SLEEP_TIMER_MODE_END_OF_TRACK
+    jz .sleep_status_copy
+    lea rdx, [rel s_tray_sleep_track_end_status]
+.sleep_status_copy:
+    mov r8d, 128
+    call [__imp_lstrcpynW]
+.sleep_status_ready:
+    mov rcx, [rsp+0x40]
+    mov edx, 1
+    xor r8d, r8d
+    lea r9, [rel g_tray_sleep_text]
+    call [__imp_AppendMenuW]
+    test eax, eax
+    jz .destroy_menu
+    mov rcx, [rsp+0x40]
+    mov edx, 0x800
+    xor r8d, r8d
+    xor r9d, r9d
+    call [__imp_AppendMenuW]
+    test eax, eax
+    jz .destroy_menu
+    mov rcx, [rsp+0x40]
+    xor edx, edx
+    mov r8d, CMD_SLEEP_CANCEL
+    lea r9, [rel s_tray_sleep_cancel]
+    call [__imp_AppendMenuW]
+    test eax, eax
+    jz .destroy_menu
+    mov rcx, [rsp+0x40]
+    xor edx, edx
+    mov r8d, CMD_SLEEP_15
+    lea r9, [rel s_tray_sleep_15]
+    call [__imp_AppendMenuW]
+    test eax, eax
+    jz .destroy_menu
+    mov rcx, [rsp+0x40]
+    xor edx, edx
+    mov r8d, CMD_SLEEP_30
+    lea r9, [rel s_tray_sleep_30]
+    call [__imp_AppendMenuW]
+    test eax, eax
+    jz .destroy_menu
+    mov rcx, [rsp+0x40]
+    xor edx, edx
+    mov r8d, CMD_SLEEP_60
+    lea r9, [rel s_tray_sleep_60]
+    call [__imp_AppendMenuW]
+    test eax, eax
+    jz .destroy_menu
+    mov rcx, [rsp+0x40]
+    xor edx, edx
+    mov r8d, CMD_SLEEP_TRACK_END
+    lea r9, [rel s_tray_sleep_track_end]
+    call [__imp_AppendMenuW]
+    test eax, eax
+    jz .destroy_menu
+    mov rcx, [rsp+0x30]
+    mov edx, 0x10
+    mov r8, [rsp+0x40]
+    lea r9, [rel s_tray_sleep_title]
+    call [__imp_AppendMenuW]
+    test eax, eax
+    jz .destroy_menu
+    mov qword [rsp+0x40], 0
+.sleep_submenu_done:
     mov rcx, [rsp+0x30]
     mov edx, 0x800
     xor r8d, r8d
     xor r9d, r9d
     call [__imp_AppendMenuW]
+    test eax, eax
+    jz .destroy_menu
     mov rcx, [rsp+0x30]
     xor edx, edx
     mov r8d, CMD_TOGGLE_PLAY
     lea r9, [rel s_mi_playpause]
     call [__imp_AppendMenuW]
+    test eax, eax
+    jz .destroy_menu
     mov rcx, [rsp+0x30]
     xor edx, edx
     mov r8d, CMD_PREV
     lea r9, [rel s_mi_prev]
     call [__imp_AppendMenuW]
+    test eax, eax
+    jz .destroy_menu
     mov rcx, [rsp+0x30]
     xor edx, edx
     mov r8d, CMD_NEXT
     lea r9, [rel s_mi_next]
     call [__imp_AppendMenuW]
+    test eax, eax
+    jz .destroy_menu
     mov rcx, [rsp+0x30]
     mov edx, 0x800
     xor r8d, r8d
     xor r9d, r9d
     call [__imp_AppendMenuW]
+    test eax, eax
+    jz .destroy_menu
     mov rcx, [rsp+0x30]
     xor edx, edx
     mov r8d, CMD_EXIT
     lea r9, [rel s_mi_exit]
     call [__imp_AppendMenuW]
+    test eax, eax
+    jz .destroy_menu
+    mov qword [rsp+0x38], 0
     lea rcx, [rsp+0x38]
     call [__imp_GetCursorPos]
+    mov ecx, eax
+    call tray_cursor_ok
+    test eax, eax
+    jz .destroy_menu
     mov rcx, [rel g_hwnd]
     call [__imp_SetForegroundWindow]
     mov rcx, [rsp+0x30]
@@ -173,6 +305,12 @@ tray_callback:
     xor r8d, r8d
     xor r9d, r9d
     call [__imp_PostMessageW]
+.destroy_menu:
+    mov rcx, [rsp+0x40]
+    test rcx, rcx
+    jz .destroy_top_menu
+    call [__imp_DestroyMenu]
+.destroy_top_menu:
     mov rcx, [rsp+0x30]
     call [__imp_DestroyMenu]
     jmp .done

@@ -4,7 +4,7 @@ Examples:
   python ui_probe.py --launch --actions "wait 800; shot build/initial.png; click 60 155; wait 300; shot build/fav.png; close"
   python ui_probe.py --actions "list"
   python ui_probe.py --actions "cmd 0x1207; wait 300; shot build/panel-hidden.png"
-  python ui_probe.py --actions "import \"demo.wav\"; wait 500; shot build/imported.png"
+  python ui_probe.py --actions "import \"D:\\Music\\demo.wav\"; wait 500; shot build/imported.png"
 
 Actions are separated by ';':
   wait MS
@@ -413,7 +413,9 @@ def main():
             time.sleep(0.3)
         elif op == "vk":
             code = int(t[1], 0)
-            u.PostMessageW(hwnd, WM_KEYDOWN, code, 0x000F0001)
+            count = int(t[2], 0) if len(t) > 2 else 1
+            for _ in range(count):
+                u.PostMessageW(hwnd, WM_KEYDOWN, code, 0x000F0001)
             u.PostMessageW(hwnd, WM_KEYUP, code, 0xC00F0001)
             time.sleep(0.3)
         elif op == "paste":
@@ -431,7 +433,7 @@ def main():
             u.SetForegroundWindow(hwnd)
             time.sleep(0.2)
         elif op == "state":
-            state_path = os.path.join(ROOT, "dist", "state.bin")
+            state_path = os.path.join(os.path.dirname(os.path.abspath(args.exe)), "state.bin")
             # 不批量删除状态文件，等待程序覆盖写出新时间戳
             before = os.stat(state_path).st_mtime_ns if os.path.exists(state_path) else -1
             u.PostMessageW(hwnd, WM_COMMAND, 0x1F00, 0)
@@ -460,7 +462,7 @@ def main():
             prompt = data[512:].decode("utf-16-le", "ignore").split("\x00", 1)[0] if len(data) > 512 else ""
             track_path = data[1536:].decode("utf-16-le", "ignore").split("\x00", 1)[0] if len(data) > 1536 else ""
             print("state " + " ".join(f"{n}={v}" for n, v in zip(names, vals))
-                  + f" queue={extra[0]} order_desc={extra[1]} playlists={extra[2]} speed={extra[3]} ab_a={extra[4]} ab_b={extra[5]} ab_track={extra[6]} eq={extra[7]} fx_ok={extra[8]} fx_handle={extra[9]} col_artist={extra[10]} col_album={extra[11]} col_duration={extra[12]} col_format={extra[13]} center_x={extra[14]} hist_count={extra[15]} ui_scale={extra[16]} density={extra[17]} row_h={extra[18]} row_pad={extra[19]} set_mask={extra[20]} set_head_mask={extra[21]} fade_enabled={extra[22]} fade_active={extra[23]} fade_target={extra[24]} fade_vol={extra[25]} fade_pending={extra[26]} desktop_lyrics={extra[27]} smtc={extra[28]} smtc_buttons={extra[29]} smtc_last_button={extra[30]} smtc_button_count={extra[31]} last_hotkey={extra[32]} hotkey_count={extra[33]} last_appcmd={extra[34]} appcmd_count={extra[35]} last_media_cmd={extra[36]} media_cmd_count={extra[37]} dpi={extra[38]} saved_dpi={extra[39]} phys_w={extra[40]} phys_h={extra[41]} multi={extra[42]} multi_count={extra[43]} stream_tempo={extra[44]} stream_base_freq={extra[45]} cover_ok={struct.unpack_from('<I', data, 440)[0] if len(data) >= 444 else 0} search={search!r} prompt={prompt!r} track_path={track_path!r}")
+                  + f" queue={extra[0]} order_desc={extra[1]} playlists={extra[2]} speed={extra[3]} ab_a={extra[4]} ab_b={extra[5]} ab_track={extra[6]} eq={extra[7]} fx_ok={extra[8]} fx_handle={extra[9]} col_artist={extra[10]} col_album={extra[11]} col_duration={extra[12]} col_format={extra[13]} center_x={extra[14]} hist_count={extra[15]} ui_scale={extra[16]} density={extra[17]} row_h={extra[18]} row_pad={extra[19]} set_mask={extra[20]} set_head_mask={extra[21]} fade_enabled={extra[22]} fade_active={extra[23]} fade_target={extra[24]} fade_vol={extra[25]} fade_pending={extra[26]} desktop_lyrics={extra[27]} smtc={extra[28]} smtc_buttons={extra[29]} smtc_last_button={extra[30]} smtc_button_count={extra[31]} last_hotkey={extra[32]} hotkey_count={extra[33]} last_appcmd={extra[34]} appcmd_count={extra[35]} last_media_cmd={extra[36]} media_cmd_count={extra[37]} dpi={extra[38]} saved_dpi={extra[39]} phys_w={extra[40]} phys_h={extra[41]} multi={extra[42]} multi_count={extra[43]} stream_tempo={extra[44]} stream_base_freq={extra[45]} cover_ok={struct.unpack_from('<I', data, 440)[0] if len(data) >= 444 else 0} file_missing={struct.unpack_from('<I', data, 444)[0] if len(data) >= 448 else 0} file_unavail={struct.unpack_from('<I', data, 448)[0] if len(data) >= 452 else 0} search={search!r} prompt={prompt!r} track_path={track_path!r}")
         elif op == "drag":
             x1, y1, x2, y2 = map(int, t[1:5])
             lp1 = ((y1 & 0xFFFF) << 16) | (x1 & 0xFFFF)

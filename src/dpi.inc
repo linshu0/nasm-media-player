@@ -27,12 +27,18 @@ section .text
 dpi_enable_awareness:
     sub rsp, 0x38
     mov qword [rsp+0x20], 0
+    mov qword [rsp+0x28], 0
+    mov dword [rsp+0x30], 0          ; 本次是否 LoadLibraryW(user32)
+    mov dword [rsp+0x34], 0          ; 任一 awareness API 成功
     lea rcx, [rel s_dpi_user32_dll]
     call [__imp_GetModuleHandleW]
     test rax, rax
     jnz .have_user32
     lea rcx, [rel s_dpi_user32_dll]
     call [__imp_LoadLibraryW]
+    test rax, rax
+    jz .try_shcore
+    mov dword [rsp+0x30], 1
 .have_user32:
     mov [rsp+0x20], rax
     test rax, rax
@@ -45,7 +51,8 @@ dpi_enable_awareness:
     mov rcx, -4
     call rax
     test eax, eax
-    jnz .done
+    jz .try_shcore
+    jmp .success
 .try_shcore:
     lea rcx, [rel s_dpi_shcore_dll]
     call [__imp_LoadLibraryW]
@@ -59,24 +66,52 @@ dpi_enable_awareness:
     jz .shcore_no_proc
     mov ecx, 2
     call rax
-    mov rcx, [rsp+0x28]
-    call [__imp_FreeLibrary]
-    jmp .done
+    test eax, eax
+    jns .success                    ; S_OK/S_FALSE 都表示 HRESULT 成功
 .shcore_no_proc:
-    mov rcx, [rsp+0x28]
-    call [__imp_FreeLibrary]
 .fallback_legacy:
     mov rax, [rsp+0x20]
     test rax, rax
-    jz .done
+    jz .cleanup
     mov rcx, rax
     lea rdx, [rel s_dpi_proc_legacy]
     call [__imp_GetProcAddress]
     test rax, rax
-    jz .done
+    jz .cleanup
     call rax
+    test eax, eax
+    jz .cleanup
+.success:
+    mov dword [rsp+0x34], 1
+.cleanup:
+    mov rcx, [rsp+0x28]
+    test rcx, rcx
+    jz .cleanup_user32
+    mov qword [rsp+0x28], 0
+    call [__imp_FreeLibrary]
+.cleanup_user32:
+    cmp dword [rsp+0x30], 0
+    je .return
+    mov rcx, [rsp+0x20]
+    test rcx, rcx
+    jz .return
+    mov qword [rsp+0x20], 0
+    call [__imp_FreeLibrary]
+.return:
+    mov eax, [rsp+0x34]
 .done:
     add rsp, 0x38
+    ret
+
+; ecx = DPI 候选值；只有现有 48..480 范围才交给窗口缩放逻辑。
+dpi_value_valid:
+    xor eax, eax
+    cmp ecx, 48
+    jb .done
+    cmp ecx, 480
+    ja .done
+    mov eax, 1
+.done:
     ret
 
 ; 读取系统 DPI；可用 MP_DPI_OVERRIDE 强制指定，仅用于离线测试
@@ -109,12 +144,12 @@ dpi_init:
     test rax, rax
     jz .fallback_dpi
     call rax
+    mov [rsp+0x30], eax
+    mov ecx, eax
+    call dpi_value_valid
     test eax, eax
-    jz .check_env
-    cmp eax, 48
-    jb .check_env
-    cmp eax, 480
-    ja .check_env
+    jz .fallback_dpi
+    mov eax, [rsp+0x30]
     mov [rel g_dpi], eax
     jmp .check_env
 .fallback_dpi:
@@ -127,15 +162,16 @@ dpi_init:
     mov rcx, rax
     mov edx, 88
     call [__imp_GetDeviceCaps]
-    mov [rsp+0x2C], eax
+    mov [rsp+0x30], eax
     xor ecx, ecx
     mov rdx, [rsp+0x28]
     call [__imp_ReleaseDC]
-    mov eax, [rsp+0x2C]
-    cmp eax, 48
-    jb .check_env
-    cmp eax, 480
-    ja .check_env
+    mov eax, [rsp+0x30]
+    mov ecx, eax
+    call dpi_value_valid
+    test eax, eax
+    jz .check_env
+    mov eax, [rsp+0x30]
     mov [rel g_dpi], eax
 .check_env:
     lea rcx, [rel s_dpi_env]

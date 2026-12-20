@@ -46,5 +46,6 @@ TRACK_IDENTITY_CORRUPT       equ 6 ; magic/版本/大小/校验/重复项等无�
 TRACK_IDENTITY_IO_ERROR      equ 7 ; 文件或内存读取失败
 TRACK_IDENTITY_INVALID       equ 8 ; 空指针、空/过长/非规范路径或输出容量不足
 TRACK_IDENTITY_EXHAUSTED     equ 9 ; generation、记录代次或 ID 空间耗尽
+TRACK_IDENTITY_CONFLICT      equ 10 ; 目标路径已被另一稳定 ID 或墓碑占用
 
 %endif

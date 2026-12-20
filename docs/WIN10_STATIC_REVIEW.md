@@ -4,13 +4,11 @@
 
 ## 结论口径与对象
 
-> **r4 版本说明**：下文静态审查最初针对 r3 便携 EXE。随后 r4 仅修改了损坏身份册/受保护侧存时队列、自定义顺序、历史的旧 DAT 降级保存分支，并增加对应回归。r4 的 PE 已重新解析：仍为同样的 12 DLL、166 个导入函数集合；上述分支未在本报告做过 Win10 运行。故本报告仍可作为 r4 未改模块的静态证据，但不是 Win10 实机通过结论。
-
 本次没有启动播放器 UI，没有下载、创建或启动 VM，也没有修改源码、工具、矩阵状态或发版。以下“PASS 静态”只表示当前源码和最终 PE 的静态证据满足某项条件；不表示 Windows 10 已运行通过。VM 矩阵现有状态仍全部为 `NOT_RUN`。
 
 | 对象 | 复核结果 |
 |---|---|
-| r3 便携 EXE（静态审查时的临时副本） | 176,640 字节；SHA-256 `436bb654bdb1493e298e05195a052cbed14cd1bef8aac5b21ae77cd314c1dab0` |
+| `_portable_snapshot_work/package/MediaPlayer.exe` | 176,640 字节；SHA-256 `436bb654bdb1493e298e05195a052cbed14cd1bef8aac5b21ae77cd314c1dab0` |
 | 工具复核 | `llvm-readobj --coff-imports/--file-headers` 得到 x64 GUI、12 DLL、166 个静态函数；与 `WIN10_PE_IMPORT_API_LEDGER.md` 一致 |
 | PE 证书 | CertificateTableSize 为 0；`Get-AuthenticodeSignature` 为 `NotSigned` |
 | 审查依据 | 当前 `src/*.asm/*.inc`、上述最终 EXE、导入台账、VM 矩阵、工程门禁及 F19/F21/F23 记录/备份 |
@@ -19,8 +17,14 @@
 
 ### 1.1 静态导入基线
 
-- **PASS 静态**：最终 PE 的静态导入是 kernel32/user32/gdi32/gdiplus/dwmapi/comdlg32/shell32/ole32/imm32/combase/comctl32/shlwapi，共 166 个名字；没有延迟导入、按序号导入或非 Windows 运行库。`combase` 的 `RoInitialize`、`RoUninitialize`、`RoGetActivationFactory`、`WindowsCreateString`、`WindowsDeleteString` 把最低装载边界定为 Windows 8 x64，高于 PE 子系统头写的 6.0。台账逐项核对的无序静态 API 在 Win10 22H2/11 x64 均有导出，因此未发现普通启动会因缺少静态导出而在加载阶段失败的项目。
-- **PASS 静态**：当前 PE 不含 DPI 较新函数的静态导入；`Entry → dpi_enable_awareness/dpi_init` 将其留在运行时解析，避免这些符号抬高装载边界。
+- **PASS 静态**：最终 PE 的静态导入是 kernel32/user32/gdi32/gdiplus/dwmapi/comdlg32/
+    shell32/ole32/imm32/combase/comctl32/shlwapi，共 166 个名字；
+    没有延迟导入、按序号导入或非 Windows 运行库。`combase` 的 `RoInitialize`、`RoUninitialize`、`R
+    oGetActivationFactory`、`WindowsCreateString`、`WindowsDeleteString`
+    把最低装载边界定为 Windows 8 x64，高于 PE 子系统头写的 6.0。
+    台账逐项核对的无序静态 API 在 Win10 22H2/11 x64 均有导出，因此未发现普通启动会因缺少静态导出而在加载阶段失败的项目。
+- **PASS 静态**：当前 PE 不含 DPI 较新函数的静态导入；`Entry →
+    dpi_enable_awareness/dpi_init` 将其留在运行时解析，避免这些符号抬高装载边界。
     `dpi_enable_awareness` 对 user32 模块句柄、三个 `GetProcAddress` 结果均判空；
     shcore 的 `LoadLibraryW` 成功后才保存句柄，解析/调用后 `FreeLibrary`。失败分支不形成空函数指针调用。
 - **风险（中，兼容边缘）**：`dpi_enable_awareness` 对 `SetProcessDpiAwarenessContext`
@@ -44,8 +48,11 @@
 
 ## 2. Win10 图标字体与 GDI
 
-- **PASS 静态**：`resolve_icon_face` 先试 `Segoe Fluent Icons`（0 列），再试 `Segoe MDL2 Assets`（1 列）。`icon_face_available` 用 `GetTextFaceW(HDC, 64, 64-WCHAR 缓冲)`，随后以 `lstrcmpiW` 核对实际被 GDI 选中的字体族；不是只按字体名称或文件存在猜测。
-- **PASS 静态**：探测按 Win64 ABI 给 `GetGlyphIndicesW` 传递 `(HDC, lpstr, 1, lpwsz, GGI_MARK_NONEXISTING_GLYPHS=1)`，第 5 参数位于调用前 32 字节影子区后的 `[rsp+20]`。
+- **PASS 静态**：`resolve_icon_face` 先试 `Segoe Fluent Icons`（0 列），
+    再试 `Segoe MDL2 Assets`（1 列）。`icon_face_available` 用 `GetTextFaceW(HDC,
+    64, 64-WCHAR 缓冲)`，随后以 `lstrcmpiW` 核对实际被 GDI 选中的字体族；不是只按字体名称或文件存在猜测。
+- **PASS 静态**：探测按 Win64 ABI 给 `GetGlyphIndicesW` 传递 `(HDC, lpstr, 1,
+    lpwsz, GGI_MARK_NONEXISTING_GLYPHS=1)`，第 5 参数位于调用前 32 字节影子区后的 `[rsp+20]`。
     返回数必须为 1，输出不得为 `FFFF`。映射表 `ICON_GLYPH_MAP_COUNT=36`，循环确有 0 到 35，
     读取 `左列/右列 + index*4` 不越表。唯一非恒等映射是时钟 `E917 → E121`；
     `icon_map_clock` 根据实际命中列改写显示码位，其余 35 项左右相同。
@@ -81,7 +88,9 @@
 - **PASS 静态（文件框）**：`open_audio_dialog` 使用 152 字节的 x64
     `OPENFILENAME`、16,384 字符缓冲和 Explorer 风格多选标志，并检查 `GetOpenFileNameW` 的布尔结果。
     取消或缓冲不足返回假时不写路径；不足的具体错误没有向用户区分，但不会越过固定缓冲。
-- **风险（中，极长拖放路径）**：`handle_dropfiles` 查文件数后逐一调用 `DragQueryFileW(…, 16384)`，却不核对每次返回的实际/所需长度，也不重新判空，直接执行 `GetFileAttributesW` / `import_audio_path`。超长拖放路径可能受截断结果影响；普通路径安全，且所有正常出口都 `DragFinish`，不泄漏 HDROP。建议仅在返回长度小于容量且串已终止时继续。
+- **风险（中，极长拖放路径）**：`handle_dropfiles` 查文件数后逐一调用 `DragQueryFileW(…,
+    16384)`，却不核对每次返回的实际/所需长度，也不重新判空，直接执行 `GetFileAttributesW/import_audio_pat
+    h`。超长拖放路径可能受截断结果影响；普通路径安全，且所有正常出口都 `DragFinish`，不泄漏 HDROP。建议仅在返回长度小于容量且串已终止时继续。
 - **风险（低，输出未初始化）**：`tray_callback` 的坐标栈槽未清零，`GetCursorPos` 返回值未检查，
     失败后仍把未初始化坐标交给 `TrackPopupMenuEx`。菜单对象创建失败有判空，AppendMenu 的局部失败只可能少菜单项；
     托盘添加失败由 `g_tray_added=0` 阻止隐藏/删除，托盘不可用不会让关闭流程挂住。

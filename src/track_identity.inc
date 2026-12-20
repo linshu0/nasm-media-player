@@ -5,19 +5,32 @@
 ; 调用者提供 TRACK_IDENTITY_FILE_SIZE 字节的可写册内存；内存布局与
 ; track_ids_v1.dat 完全相同，因此原子保存无需额外复制或分配。
 ;
-; 路径等价沿用 paths_equal_w 的语义：仅 ASCII A-Z 不区分大小写，/ 与 \
-; 等价，其它 Unicode 字符按原值比较。落盘保存规范化后的 '/'+小写形式。
-; 同一规范化路径（含墓碑）终身对应一个 ID；生产清库用 identity_clear_active
-; 把活动项转墓碑，保留 next_id 并增加 generation。identity_reset 保留为
-; 阶段1的显式全量重置接口，不从曲库生命周期调用。
+; v1 落盘规范仍仅折叠 ASCII A-Z，/ 与 \ 等价，其它 Unicode
+; 字符按原值保存；格式、哈希与旧记录均不改。在线文件的路径查
+; 重与墓碑复活可额外以 FileId 证明同一文件，仅复用原记录。
+; v1 固定提供 256 个活动／历史记录槽；满册时只回收一条墓碑，因此历史
+; 条目不会在格式容量内造成映射寿命耗尽。只有 count 已满且存在墓碑时，
+; 才按最低记录索引回收一槽，并始终以单调 next_id 分配新 ID。旧 ID 绝不复用。
+; 回收只缩短旧路径映射的寿命：被回收路径以后重新登记会得到新 ID，旧 ID
+; 永不指向该新路径，仍引用旧 ID 的侧存应按 UNRESOLVED 回退旧槽。回收策略
+; 不保证已回收路径复活原 ID；未被回收的墓碑仍以原 ID 执行 REVIVED。
+; 生产清库用 identity_clear_active 把活动项转墓碑，保留 next_id 并增加
+; generation。identity_reset 保留为阶段1的显式全量重置接口，不从曲库
+; 生命周期调用。
 ; ============================================================
 
 %include "track_identity_constants.inc"
 
 global identity_init, identity_reset, identity_clear_active, identity_register_path
+global identity_rebind_path
 global identity_remove_id, identity_find_path, identity_get_path
 global identity_validate, identity_serialize, identity_deserialize
 global identity_save, identity_load
+global identity_same_file_w
+
+section .data
+s_fileid_kernel32: dw 'k','e','r','n','e','l','3','2','.','d','l','l',0
+s_fileid_api:      db 'GetFileInformationByHandle',0
 
 section .text
 
@@ -25,6 +38,103 @@ section .text
 %define TID_FNV_OFFSET 0xCBF29CE484222325
 %define TID_FNV_PRIME  0x00000100000001B3
 %define TID_MAX_QWORD  0xFFFFFFFFFFFFFFFF
+
+; rcx=path1, rdx=path2。只读文件元数据；两个可用句柄同时
+; 成功打开且 volsn+index High/Low 三项全同才返回 1。缺失、不可访问、
+; NULL/空路径或任一元数据接口失败返回 0。每个已打开句柄必经
+; CloseHandle；该函数不修改路径或文件。
+identity_same_file_w:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 0xC0
+    mov dword [rsp+0xBC], 0
+    test rcx, rcx
+    jz .done
+    test rdx, rdx
+    jz .done
+    cmp word [rcx], 0
+    je .done
+    cmp word [rdx], 0
+    je .done
+    mov rsi, rcx
+    mov rdi, rdx
+    ; dwDesiredAccess=0 只读元数据；尽量兼容已打开的读/写/删除句柄。
+    mov rcx, rsi
+    xor edx, edx
+    mov r8d, 7                          ; FILE_SHARE_READ|WRITE|DELETE
+    xor r9d, r9d
+    mov qword [rsp+0x20], 3             ; OPEN_EXISTING
+    mov qword [rsp+0x28], 0x80          ; FILE_ATTRIBUTE_NORMAL
+    mov qword [rsp+0x30], 0
+    call [__imp_CreateFileW]
+    cmp rax, -1
+    je .done
+    mov rbx, rax
+
+    mov rcx, rdi
+    xor edx, edx
+    mov r8d, 7
+    xor r9d, r9d
+    mov qword [rsp+0x20], 3
+    mov qword [rsp+0x28], 0x80
+    mov qword [rsp+0x30], 0
+    call [__imp_CreateFileW]
+    cmp rax, -1
+    je .close_first
+    mov [rsp+0x38], rax
+
+    ; mediaplayer.asm 未静态导入此 API；其 GetProcAddress 已存在，
+    ; 运行时从已加载的 kernel32 解析，无需改产品导入表。
+    lea rcx, [rel s_fileid_kernel32]
+    call [__imp_GetModuleHandleW]
+    test rax, rax
+    jz .close_pair
+    mov rcx, rax
+    lea rdx, [rel s_fileid_api]
+    call [__imp_GetProcAddress]
+    test rax, rax
+    jz .close_pair
+    mov [rsp+0xB0], rax
+
+    mov rcx, rbx
+    lea rdx, [rsp+0x40]
+    call qword [rsp+0xB0]
+    test eax, eax
+    jz .close_pair
+    mov rcx, [rsp+0x38]
+    lea rdx, [rsp+0x78]
+    call qword [rsp+0xB0]
+    test eax, eax
+    jz .close_pair
+
+    mov eax, [rsp+0x40 + 28]
+    cmp eax, [rsp+0x78 + 28]
+    jne .close_pair
+    mov eax, [rsp+0x40 + 44]
+    cmp eax, [rsp+0x78 + 44]
+    jne .close_pair
+    mov eax, [rsp+0x40 + 48]
+    cmp eax, [rsp+0x78 + 48]
+    jne .close_pair
+    mov dword [rsp+0xBC], 1
+
+.close_pair:
+    mov rcx, rbx
+    call [__imp_CloseHandle]
+    mov rcx, [rsp+0x38]
+    call [__imp_CloseHandle]
+    jmp .done
+.close_first:
+    mov rcx, rbx
+    call [__imp_CloseHandle]
+.done:
+    mov eax, [rsp+0xBC]
+    add rsp, 0xC0
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
 
 ; rcx=输入 UTF-16 路径，rdx=hash 输出，r8d=长度输出，r9d=要求已是规范形式
 ; 返回 OK；空、超 519 字符或非规范形式返回 INVALID。
@@ -471,6 +581,8 @@ identity_register_path:
     mov rbx, rcx
     mov [rsp + 0x28], rdx
     mov [rsp + 0x30], r8
+    ; 非零表示本次从满册墓碑槽回收；count 必须继续保留容量值。
+    mov dword [rsp + 0x58], 0
     call identity_validate
     test eax, eax
     jnz .done
@@ -488,7 +600,7 @@ identity_register_path:
     mov edi, [rbx + TRACK_IDENTITY_HDR_COUNT]
 .scan:
     cmp esi, edi
-    jae .allocate
+    jae .fileid_active
     mov eax, esi
     imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
     lea r8, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
@@ -506,6 +618,7 @@ identity_register_path:
     je .found
     cmp qword [r8 + TRACK_IDENTITY_REC_GENERATION], TID_MAX_QWORD
     je .exhausted
+.revive:
     mov dword [r8 + TRACK_IDENTITY_REC_FLAGS], TRACK_IDENTITY_FLAG_ACTIVE
     inc qword [r8 + TRACK_IDENTITY_REC_GENERATION]
     mov rcx, rbx
@@ -532,9 +645,83 @@ identity_register_path:
     inc esi
     jmp .scan
 
+.fileid_active:
+    ; 哈希/文本未命中后仅对在线记录做 FileId 回退。先找活动项，
+    ; 避免旧库已有多个别名项时误复活另一条墓碑。
+    xor esi, esi
+    mov edi, [rbx + TRACK_IDENTITY_HDR_COUNT]
+.fileid_active_loop:
+    cmp esi, edi
+    jae .fileid_tombstone
+    mov eax, esi
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea r8, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
+    cmp dword [r8 + TRACK_IDENTITY_REC_FLAGS], TRACK_IDENTITY_FLAG_ACTIVE
+    jne .fileid_active_next
+    mov rcx, [rsp + 0x28]
+    lea rdx, [r8 + TRACK_IDENTITY_REC_PATH]
+    call identity_same_file_w
+    test eax, eax
+    jnz .fileid_found_active
+.fileid_active_next:
+    inc esi
+    jmp .fileid_active_loop
+.fileid_found_active:
+    mov eax, esi
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea r8, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
+    mov [rsp + 0x48], r8
+    jmp .found
+
+.fileid_tombstone:
+    xor esi, esi
+    mov edi, [rbx + TRACK_IDENTITY_HDR_COUNT]
+.fileid_tombstone_loop:
+    cmp esi, edi
+    jae .allocate
+    mov eax, esi
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea r8, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
+    cmp dword [r8 + TRACK_IDENTITY_REC_FLAGS], TRACK_IDENTITY_FLAG_TOMBSTONE
+    jne .fileid_tombstone_next
+    mov rcx, [rsp + 0x28]
+    lea rdx, [r8 + TRACK_IDENTITY_REC_PATH]
+    call identity_same_file_w
+    test eax, eax
+    jnz .fileid_found_tombstone
+.fileid_tombstone_next:
+    inc esi
+    jmp .fileid_tombstone_loop
+.fileid_found_tombstone:
+    mov eax, esi
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea r8, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
+    mov [rsp + 0x48], r8
+    cmp qword [r8 + TRACK_IDENTITY_REC_GENERATION], TID_MAX_QWORD
+    je .exhausted
+    jmp .revive
+
 .allocate:
     cmp edi, TRACK_IDENTITY_CAPACITY
+    jb .allocate_slot
+    ; 满册时只挑最低记录索引的墓碑。identity_validate 已确认整册及
+    ; 该记录原本是受摘要保护的 TOMBSTONE；全部活动则维持 FULL。
+    xor esi, esi
+.find_reclaimable:
+    cmp esi, edi
     jae .full
+    mov eax, esi
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea r8, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
+    cmp dword [r8 + TRACK_IDENTITY_REC_FLAGS], TRACK_IDENTITY_FLAG_TOMBSTONE
+    je .reclaim_found
+    inc esi
+    jmp .find_reclaimable
+.reclaim_found:
+    mov edi, esi
+    mov dword [rsp + 0x58], 1
+    ; 先完成原有 next_id 边界检查；耗尽时不得改动已校验墓碑。
+.allocate_slot:
     mov rax, [rbx + TRACK_IDENTITY_HDR_NEXT_ID]
     test rax, rax
     jz .exhausted
@@ -586,7 +773,10 @@ identity_register_path:
     inc qword [rbx + TRACK_IDENTITY_HDR_NEXT_ID]
     mov eax, [rsp + 0x44]
     inc eax
+    cmp dword [rsp + 0x58], 0
+    jne .count_kept
     mov [rbx + TRACK_IDENTITY_HDR_COUNT], eax
+.count_kept:
     mov rcx, rbx
     call identity_rehash
     mov rax, [rsp + 0x50]
@@ -605,6 +795,127 @@ identity_register_path:
     jmp .done
 .exhausted:
     mov eax, TRACK_IDENTITY_EXHAUSTED
+.done:
+    add rsp, 0x60
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; rcx=有效册，rdx=已有活动 ID，r8=新的规范路径。只改该 ID 记录的
+; 路径/哈希/长度并重算整册 checksum；ID、generation、flags、next_id、
+; count 与格式版本保持不变。另一 ID（含墓碑）占同文本或同 FileId 时拒绝。
+identity_rebind_path:
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 0x60
+    mov rbx, rcx
+    mov [rsp+0x28], rdx
+    mov [rsp+0x30], r8
+    call identity_validate
+    test eax, eax
+    jnz .done
+    cmp qword [rsp+0x28], 0
+    jz .invalid
+    mov rcx, [rsp+0x30]
+    test rcx, rcx
+    jz .invalid
+    lea rdx, [rsp+0x38]
+    lea r8, [rsp+0x40]
+    mov r9d, 1
+    call identity_canonical_hash
+    test eax, eax
+    jnz .invalid
+
+    ; 先把所有别的 ID（活动项与墓碑）都查完，再动目标记录。
+    xor esi, esi
+    mov edi, [rbx + TRACK_IDENTITY_HDR_COUNT]
+.conflict_loop:
+    cmp esi, edi
+    jae .find_target
+    mov eax, esi
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea r8, [rbx + TRACK_IDENTITY_HEADER_SIZE]
+    add r8, rax
+    mov rax, [rsp+0x28]
+    cmp [r8 + TRACK_IDENTITY_REC_ID], rax
+    je .conflict_next
+    mov rax, [rsp+0x38]
+    cmp rax, [r8 + TRACK_IDENTITY_REC_PATH_HASH]
+    jne .check_fileid
+    mov rcx, [rsp+0x30]
+    lea rdx, [r8 + TRACK_IDENTITY_REC_PATH]
+    call identity_path_matches_stored
+    test eax, eax
+    jnz .conflict
+.check_fileid:
+    mov eax, esi
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea r8, [rbx + TRACK_IDENTITY_HEADER_SIZE]
+    add r8, rax
+    mov rcx, [rsp+0x30]
+    lea rdx, [r8 + TRACK_IDENTITY_REC_PATH]
+    call identity_same_file_w
+    test eax, eax
+    jnz .conflict
+.conflict_next:
+    inc esi
+    jmp .conflict_loop
+
+.find_target:
+    xor esi, esi
+    mov edi, [rbx + TRACK_IDENTITY_HDR_COUNT]
+.target_loop:
+    cmp esi, edi
+    jae .no_match
+    mov eax, esi
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea r8, [rbx + TRACK_IDENTITY_HEADER_SIZE]
+    add r8, rax
+    mov rax, [rsp+0x28]
+    cmp [r8 + TRACK_IDENTITY_REC_ID], rax
+    je .target_found
+    inc esi
+    jmp .target_loop
+.target_found:
+    cmp dword [r8 + TRACK_IDENTITY_REC_FLAGS], TRACK_IDENTITY_FLAG_ACTIVE
+    jne .no_match
+    mov [rsp+0x48], r8
+    lea rdi, [r8 + TRACK_IDENTITY_REC_PATH]
+    xor eax, eax
+    mov ecx, TRACK_IDENTITY_PATH_BYTES / 8
+    cld
+    rep stosq
+    mov r8, [rsp+0x48]
+    mov rax, [rsp+0x38]
+    mov [r8 + TRACK_IDENTITY_REC_PATH_HASH], rax
+    mov eax, [rsp+0x40]
+    mov [r8 + TRACK_IDENTITY_REC_PATH_LEN], eax
+    mov rsi, [rsp+0x30]
+    lea rdi, [r8 + TRACK_IDENTITY_REC_PATH]
+.copy_path:
+    mov ax, [rsi]
+    mov [rdi], ax
+    test ax, ax
+    jz .copied
+    add rsi, 2
+    add rdi, 2
+    jmp .copy_path
+.copied:
+    mov rcx, rbx
+    call identity_rehash
+    mov rcx, rbx
+    call identity_validate
+    jmp .done
+.conflict:
+    mov eax, TRACK_IDENTITY_CONFLICT
+    jmp .done
+.no_match:
+    mov eax, TRACK_IDENTITY_NO_MATCH
+    jmp .done
+.invalid:
+    mov eax, TRACK_IDENTITY_INVALID
 .done:
     add rsp, 0x60
     pop rdi
@@ -637,7 +948,7 @@ identity_find_path:
     mov edi, [rbx + TRACK_IDENTITY_HDR_COUNT]
 .scan:
     cmp esi, edi
-    jae .no_match
+    jae .fileid_scan
     mov eax, esi
     imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
     lea r8, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
@@ -654,6 +965,7 @@ identity_find_path:
     mov eax, esi
     imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
     lea r8, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
+.emit_found:
     mov rax, [r8 + TRACK_IDENTITY_REC_ID]
     mov rcx, [rsp + 0x30]
     test rcx, rcx
@@ -665,6 +977,31 @@ identity_find_path:
 .next:
     inc esi
     jmp .scan
+.fileid_scan:
+    ; 查询只接受活动记录；文件或旧路径缺失时返回 NO_MATCH。
+    xor esi, esi
+    mov edi, [rbx + TRACK_IDENTITY_HDR_COUNT]
+.fileid_loop:
+    cmp esi, edi
+    jae .no_match
+    mov eax, esi
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea r8, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
+    cmp dword [r8 + TRACK_IDENTITY_REC_FLAGS], TRACK_IDENTITY_FLAG_ACTIVE
+    jne .fileid_next
+    mov rcx, [rsp + 0x38]
+    lea rdx, [r8 + TRACK_IDENTITY_REC_PATH]
+    call identity_same_file_w
+    test eax, eax
+    jnz .fileid_found
+.fileid_next:
+    inc esi
+    jmp .fileid_loop
+.fileid_found:
+    mov eax, esi
+    imul rax, rax, TRACK_IDENTITY_RECORD_SIZE
+    lea r8, [rbx + rax + TRACK_IDENTITY_HEADER_SIZE]
+    jmp .emit_found
 .no_match:
     mov eax, TRACK_IDENTITY_NO_MATCH
     jmp .done

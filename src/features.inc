@@ -23,6 +23,7 @@ CMD_TOGGLE_SIDEBAR equ 0x1213
 CMD_TOGGLE_MUTE  equ 0x1214
 CMD_CLEAR_LIBRARY equ 0x1215
 CMD_SETTINGS     equ 0x121B
+CMD_SHORTCUTS     equ 0x121C
 CMD_TEST_DUMP    equ 0x1F00
 CMD_SORT_DEFAULT equ 0x1216
 CMD_SORT_TITLE   equ 0x1217
@@ -35,6 +36,7 @@ CMD_PLAYLIST_ADD_BASE equ 0x12B0
 CMD_TRACK_LYRICS equ 0x1221
 CMD_TRACK_META equ 0x1222
 CMD_TRACK_COVER equ 0x1223
+CMD_TRACK_RELOCATE equ 0x1265
 CMD_TRACK_QUEUE_ADD equ 0x1224
 CMD_TRACK_QUEUE_REMOVE equ 0x1225
 CMD_TRACK_PLAYLIST_REMOVE equ 0x1226
@@ -45,6 +47,8 @@ CMD_PLAYLIST_DELETE equ 0x122A
 CMD_PLAYLIST_NEW equ 0x122B
 CMD_PLAYLIST_COVER equ 0x1239
 CMD_PLAYLIST_COVER_CLEAR equ 0x123A
+CMD_PLAYLIST_IMPORT_M3U equ 0x1266
+CMD_PLAYLIST_EXPORT_M3U equ 0x1267
 CMD_CLEAR_QUEUE equ 0x122C
 CMD_SORT_FORMAT equ 0x122D
 CMD_SORT_CUSTOM equ 0x122E
@@ -65,6 +69,11 @@ CMD_EQ_VOCAL equ 0x124A
 CMD_EQ_TREBLE equ 0x124B
   CMD_EQ_POP equ 0x124C
   CMD_EQ_CUSTOM equ 0x124D
+CMD_SLEEP_CANCEL equ 0x1270
+CMD_SLEEP_15     equ 0x1271
+CMD_SLEEP_30     equ 0x1272
+CMD_SLEEP_60     equ 0x1273
+CMD_SLEEP_TRACK_END equ 0x1274
 CMD_FONT_90 equ 0x1250
 CMD_FONT_100 equ 0x1251
 CMD_FONT_110 equ 0x1252
@@ -95,6 +104,8 @@ global queue_save_file, queue_save_file_no_notify
 global queue_load_file, queue_build_path, write_file_atomic
 global g_queue_count, g_queue_order, g_queue_buf, g_queue_path, g_queue_dirty
 global g_track_count, g_path_buf
+; FEAT-12 无窗口夹具通过真实 rebuild/filter 链检查计数、顺序与排序。
+global rebuild_view, g_view_count, g_view_order, g_sort_mode, g_sort_desc
 global custom_sync, custom_save_file, custom_save_file_no_notify, custom_build_path
 global custom_flush_dirty, g_custom_order, g_custom_count, g_custom_buf, g_custom_path
 global g_custom_dirty
@@ -120,7 +131,6 @@ g_history_order resd 64
 g_history_dirty resd 1
 g_sort_mode     resd 1
 g_sort_desc     resd 1
-g_media_hotkeys_ok resd 1
 g_right_hidden  resd 1
 g_sidebar_hidden resd 1
 g_ctx_track     resd 1
@@ -137,6 +147,18 @@ g_col_duration_w resd 1
 g_col_format_w  resd 1
 g_col_drag      resd 1
 g_col_drag_left resd 1
+; FEAT-15 窗口交互状态；顺序模型位于 drag_reorder.inc。
+g_drag_reorder_ui          resd 1
+g_drag_reorder_start_x     resd 1
+g_drag_reorder_start_y     resd 1
+g_drag_reorder_source_track resd 1
+g_drag_reorder_failed      resd 1
+g_drag_reorder_failed_view resd 1
+g_drag_reorder_backup      resd MAX_TRACKS
+g_drag_reorder_old_current resd 1
+g_drag_reorder_old_selected resd 1
+g_drag_reorder_old_scroll  resd 1
+g_drag_reorder_old_qdirty  resd 1
 
 section .data
 view_titles:
@@ -167,6 +189,8 @@ s_font_system_option:
     dw 0x7CFB, 0x7EDF, 0x9ED8, 0x8BA4, 0x5B57, 0x4F53, 0
 s_font_custom_option:
     dw 0x9009, 0x62E9, 0x5B57, 0x4F53, 0x6587, 0x4EF6, 0x2026, 0
+s_drag_reorder_failed:
+    dw 0x4FDD, 0x5B58, 0x5931, 0x8D25, 0xFF0C, 0x5DF2, 0x6062, 0x590D, 0x539F, 0x987A, 0x5E8F, 0
 s_mi_hide_tray:
     dw 0x9690, 0x85CF, 0x5230, 0x6258, 0x76D8, 0
 s_mi_close_tray:
@@ -755,23 +779,25 @@ custom_move_track:
     add rsp, 0x38
     ret
 
-queue_add_track:
+; ecx=曲目索引；仅修改内存并标 dirty，不保存、不刷新视图。
+; 返回 1=已加入，0=已存在，-1=索引/容量无效。
+queue_add_track_raw:
     sub rsp, 0x38
     mov [rsp+0x20], ecx
     cmp ecx, TRACK_COUNT
-    jb .done
+    jb .invalid
     cmp ecx, [rel g_track_count]
-    jae .done
+    jae .invalid
     mov r8d, [rel g_queue_count]
     cmp r8d, MAX_TRACKS
-    jae .done
+    jae .invalid
     xor eax, eax
     lea r9, [rel g_queue_order]
 .scan:
     cmp eax, r8d
     jge .append
     cmp [r9+rax*4], ecx
-    je .done
+    je .duplicate
     inc eax
     jmp .scan
 .append:
@@ -779,12 +805,30 @@ queue_add_track:
     inc r8d
     mov [rel g_queue_count], r8d
     mov dword [rel g_queue_dirty], 1
+    mov eax, 1
+    add rsp, 0x38
+    ret
+.duplicate:
+    xor eax, eax
+    add rsp, 0x38
+    ret
+.invalid:
+    mov eax, -1
+    add rsp, 0x38
+    ret
+
+queue_add_track:
+    sub rsp, 0x38
+    call queue_add_track_raw
+    cmp eax, 1
+    jne .done
     cmp dword [rel g_view], VIEW_QUEUE
     jne .redraw
     call rebuild_view
     call layout_update
 .redraw:
     call invalidate_window
+    mov eax, 1
 .done:
     add rsp, 0x38
     ret
@@ -1499,82 +1543,6 @@ media_execute:
     add rsp, 0x28
     ret
 
-media_hotkeys_init:
-    sub rsp, 0x28
-    cmp dword [rel g_settings_hotkeys], 0
-    jne .enabled
-    mov dword [rel g_media_hotkeys_ok], 0
-    jmp .done
-.enabled:
-    mov rcx, [rel g_hwnd]
-    mov edx, 1
-    xor r8d, r8d
-    mov r9d, 0xB3
-    call [__imp_RegisterHotKey]
-    test eax, eax
-    jz .fail1
-    mov rcx, [rel g_hwnd]
-    mov edx, 2
-    xor r8d, r8d
-    mov r9d, 0xB0
-    call [__imp_RegisterHotKey]
-    test eax, eax
-    jz .fail2
-    mov rcx, [rel g_hwnd]
-    mov edx, 3
-    xor r8d, r8d
-    mov r9d, 0xB1
-    call [__imp_RegisterHotKey]
-    test eax, eax
-    jz .fail3
-    mov rcx, [rel g_hwnd]
-    mov edx, 4
-    xor r8d, r8d
-    mov r9d, 0xB2
-    call [__imp_RegisterHotKey]
-    test eax, eax
-    jz .fail4
-    mov dword [rel g_media_hotkeys_ok], 1
-    jmp .done
-.fail4:
-    mov rcx, [rel g_hwnd]
-    mov edx, 3
-    call [__imp_UnregisterHotKey]
-.fail3:
-    mov rcx, [rel g_hwnd]
-    mov edx, 2
-    call [__imp_UnregisterHotKey]
-.fail2:
-    mov rcx, [rel g_hwnd]
-    mov edx, 1
-    call [__imp_UnregisterHotKey]
-.fail1:
-    mov dword [rel g_media_hotkeys_ok], 0
-.done:
-    add rsp, 0x28
-    ret
-
-media_hotkeys_shutdown:
-    sub rsp, 0x28
-    cmp dword [rel g_media_hotkeys_ok], 0
-    je .done
-    mov rcx, [rel g_hwnd]
-    mov edx, 1
-    call [__imp_UnregisterHotKey]
-    mov rcx, [rel g_hwnd]
-    mov edx, 2
-    call [__imp_UnregisterHotKey]
-    mov rcx, [rel g_hwnd]
-    mov edx, 3
-    call [__imp_UnregisterHotKey]
-    mov rcx, [rel g_hwnd]
-    mov edx, 4
-    call [__imp_UnregisterHotKey]
-    mov dword [rel g_media_hotkeys_ok], 0
-.done:
-    add rsp, 0x28
-    ret
-
 ; 切换指定曲目的收藏；ecx=曲目索引
 toggle_favorite_index:
     sub rsp, 0x28
@@ -2237,6 +2205,11 @@ show_title_menu:
     lea r9, [rel s_mi_settings]
     call [__imp_AppendMenuW]
     mov rcx, [rsp+0x30]
+    xor edx, edx
+    mov r8d, CMD_SHORTCUTS
+    lea r9, [rel s_mi_shortcuts]
+    call [__imp_AppendMenuW]
+    mov rcx, [rsp+0x30]
     mov edx, 0x800
     xor r8d, r8d
     xor r9d, r9d
@@ -2320,6 +2293,27 @@ show_track_menu:
     mov r8d, CMD_TRACK_COVER
     lea r9, [rel s_mi_set_cover]
     call [__imp_AppendMenuW]
+    mov eax, [rel g_ctx_track]
+    cmp eax, [rel g_track_count]
+    jae .after_relink_menu
+    lea rdx, [rel g_track_file_state]
+    mov eax, [rdx+rax*4]
+    cmp eax, FILE_STATE_MISSING
+    je .add_relink_menu
+    cmp eax, FILE_STATE_UNAVAILABLE
+    jne .after_relink_menu
+.add_relink_menu:
+    mov rcx, [rsp+0x30]
+    mov edx, 0x800
+    xor r8d, r8d
+    xor r9d, r9d
+    call [__imp_AppendMenuW]
+    mov rcx, [rsp+0x30]
+    xor edx, edx
+    mov r8d, CMD_TRACK_RELOCATE
+    lea r9, [rel s_mi_relocate]
+    call [__imp_AppendMenuW]
+.after_relink_menu:
     mov rcx, [rsp+0x30]
     xor edx, edx
     mov r8d, CMD_TRACK_QUEUE_ADD
@@ -2468,6 +2462,21 @@ show_playlist_menu:
     xor edx, edx
     mov r8d, CMD_PLAYLIST_COVER_CLEAR
     lea r9, [rel s_mi_playlist_cover_clear]
+    call [__imp_AppendMenuW]
+    mov rcx, [rsp+0x30]
+    mov edx, 0x800
+    xor r8d, r8d
+    xor r9d, r9d
+    call [__imp_AppendMenuW]
+    mov rcx, [rsp+0x30]
+    xor edx, edx
+    mov r8d, CMD_PLAYLIST_IMPORT_M3U
+    lea r9, [rel s_m3u_menu_import]
+    call [__imp_AppendMenuW]
+    mov rcx, [rsp+0x30]
+    xor edx, edx
+    mov r8d, CMD_PLAYLIST_EXPORT_M3U
+    lea r9, [rel s_m3u_menu_export]
     call [__imp_AppendMenuW]
     mov rcx, [rsp+0x30]
     mov edx, 0x800
@@ -2706,6 +2715,16 @@ handle_menu_command:
     je .font_system
     cmp ecx, CMD_FONT_CUSTOM
     je .font_custom
+    cmp ecx, CMD_SLEEP_CANCEL
+    je .sleep_cancel
+    cmp ecx, CMD_SLEEP_15
+    je .sleep_15
+    cmp ecx, CMD_SLEEP_30
+    je .sleep_30
+    cmp ecx, CMD_SLEEP_60
+    je .sleep_60
+    cmp ecx, CMD_SLEEP_TRACK_END
+    je .sleep_track_end
     cmp ecx, CMD_OPEN
     je .open
     cmp ecx, CMD_EXIT
@@ -2722,6 +2741,8 @@ handle_menu_command:
     je .panel
     cmp ecx, CMD_ABOUT
     je .about
+    cmp ecx, CMD_SHORTCUTS
+    je .shortcuts
     cmp ecx, CMD_PLAY_ALL
     je .playall
     cmp ecx, CMD_TRACK_PLAY
@@ -2736,6 +2757,8 @@ handle_menu_command:
     je .track_lyrics
     cmp ecx, CMD_TRACK_COVER
     je .track_cover
+    cmp ecx, CMD_TRACK_RELOCATE
+    je .track_relocate
     cmp ecx, CMD_TRACK_QUEUE_ADD
     je .track_queue_add
     cmp ecx, CMD_TRACK_QUEUE_REMOVE
@@ -2782,6 +2805,10 @@ handle_menu_command:
     je .playlist_cover
     cmp ecx, CMD_PLAYLIST_COVER_CLEAR
     je .playlist_cover_clear
+    cmp ecx, CMD_PLAYLIST_IMPORT_M3U
+    je .playlist_import_m3u
+    cmp ecx, CMD_PLAYLIST_EXPORT_M3U
+    je .playlist_export_m3u
     cmp ecx, CMD_PLAYLIST_NEW
     je .playlist_new
     cmp ecx, CMD_TRACK_PLAYLIST_REMOVE
@@ -2928,6 +2955,13 @@ handle_menu_command:
     mov r9d, 0x40
     call [__imp_MessageBoxW]
     jmp .done
+.shortcuts:
+    xor ecx, ecx
+    lea rdx, [rel s_shortcuts_text]
+    lea r8, [rel s_mi_shortcuts]
+    mov r9d, 0x40
+    call [__imp_MessageBoxW]
+    jmp .done
 .playall:
     call play_view_all
     jmp .done
@@ -2968,6 +3002,10 @@ handle_menu_command:
     mov ecx, [rel g_ctx_track]
     call pick_cover_for_track
     jmp .done
+.track_relocate:
+    mov ecx, [rel g_ctx_track]
+    call relink_prompt_slot
+    jmp .done
 .track_queue_add:
     mov ecx, [rel g_ctx_track]
     call queue_add_track
@@ -2981,6 +3019,24 @@ handle_menu_command:
     jmp .done
 .tray_show:
     call tray_show_main
+    jmp .done
+.sleep_cancel:
+    call sleep_timer_cancel_runtime
+    jmp .done
+.sleep_15:
+    mov ecx, 900
+    call sleep_timer_set_seconds
+    jmp .done
+.sleep_30:
+    mov ecx, 1800
+    call sleep_timer_set_seconds
+    jmp .done
+.sleep_60:
+    mov ecx, 3600
+    call sleep_timer_set_seconds
+    jmp .done
+.sleep_track_end:
+    call sleep_timer_arm_track_end
     jmp .done
 .sidebar:
     call toggle_sidebar
@@ -3044,6 +3100,12 @@ handle_menu_command:
 .playlist_cover_clear:
     mov ecx, [rel g_ctx_playlist]
     call playlist_clear_cover
+    jmp .done
+.playlist_import_m3u:
+    call m3u_feat09_ui_import_ctx
+    jmp .done
+.playlist_export_m3u:
+    call m3u_feat09_ui_export_ctx
     jmp .done
 .track_playlist_remove:
     mov ecx, [rel g_view]

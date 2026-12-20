@@ -242,11 +242,10 @@ queue_identity_load:
     cmp dword [rsp+0x58], 0
     jne .size_bad_close
     mov [rsp+0x50], rax
+    ; BUG-01/V24-01：超过最大合法结构长度直接拒绝，绝不截短后解析部分内容。
+    cmp rax, QUEUE_IDS_MAX_FILE_SIZE
+    ja .size_bad_close
     mov r8d, eax
-    cmp r8d, QUEUE_IDS_MAX_FILE_SIZE
-    jbe .read_size_ok
-    mov r8d, QUEUE_IDS_MAX_FILE_SIZE
-.read_size_ok:
     test r8d, r8d
     jz .size_bad_close
     mov rcx, [rsp+0x40]
@@ -256,6 +255,11 @@ queue_identity_load:
     call [__imp_ReadFile]
     test eax, eax
     jz .io_close
+    ; ReadFile 返回 TRUE 仍可能是短读：实际字节数必须等于 GetFileSize 的原始长度。
+    ; 不完整缓冲区禁止进入magic/校验/ID解析，关闭句柄后按损坏回退。
+    mov eax, [rsp+0x60]
+    cmp rax, [rsp+0x50]
+    jne .size_bad_close
     mov rcx, [rsp+0x40]
     call [__imp_CloseHandle]
     mov qword [rsp+0x40], 0

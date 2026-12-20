@@ -5,23 +5,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-
-function Find-Nasm {
-    $candidates = @()
-    if ($env:NASM) { $candidates += $env:NASM }
-    $candidates += (Join-Path $env:ProgramFiles 'NASM\nasm.exe')
-    $x86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
-    if ($x86) { $candidates += (Join-Path $x86 'NASM\nasm.exe') }
-    $candidates += 'C:\NASM\nasm.exe'
-    foreach ($cand in $candidates) {
-        if ($cand -and (Test-Path -LiteralPath $cand)) { return (Resolve-Path -LiteralPath $cand).Path }
-    }
-    $cmd = Get-Command 'nasm.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd) { return $cmd.Source }
-    throw '未找到 NASM。请设置环境变量 NASM 指向 nasm.exe，或把 NASM 加入 PATH。'
-}
-
-$nasm = Find-Nasm
+$nasm = '<NASM_EXE>'
+$llvm = '<LLVM_BIN>'
 
 if (-not $Offset) {
     $ev = Get-WinEvent -FilterHashtable @{LogName='Application'; Level=2; StartTime=(Get-Date).AddDays(-1)} -ErrorAction SilentlyContinue |
@@ -46,7 +31,7 @@ if ($offsetValue -lt $textRva) { throw ("崩溃偏移 0x{0:X} 小于 .text RVA 0
 $target = [int]($offsetValue - $textRva)
 Write-Host ("fault RVA: 0x{0:X}  -> text offset: 0x{1:X}" -f $offsetValue, $target)
 
-$lines = Get-Content -LiteralPath $listing -Encoding UTF8
+$lines = Get-Content $listing -Encoding UTF8
 $matches = @()
 for ($i = 0; $i -lt $lines.Count; $i++) {
     $m = [regex]::Match($lines[$i], '^\s*\d+\s+([0-9A-Fa-f]{8})\s')

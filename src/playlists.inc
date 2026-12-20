@@ -7,7 +7,8 @@ PLAYLIST_COVER_BYTES equ MEDIA_STORED_PATH_CAPACITY_CHARS*2
 PLAYLIST_VERSION equ 3
 PLAYLISTS_BUF_BYTES equ 12 + MAX_USER_PLAYLISTS*PLAYLIST_REC_SIZE_V2
 
-global playlists_save, playlists_load, playlists_drop_removed_tracks
+global playlists_save, playlists_save_no_notify, playlists_load, playlists_drop_removed_tracks
+global playlists_flush, g_playlists_save_bytes
 global g_user_playlist_count, g_user_playlist_counts, g_user_playlist_tracks
 global g_user_playlist_names, g_user_playlist_covers
 
@@ -19,6 +20,7 @@ g_user_playlist_covers resb MAX_USER_PLAYLISTS*PLAYLIST_COVER_BYTES
 g_user_playlist_tracks resd MAX_USER_PLAYLISTS*64
 g_playlists_path resb MEDIA_PATH_CAPACITY_CHARS*2
 g_playlists_buf resb PLAYLISTS_BUF_BYTES
+g_playlists_save_bytes resd 1
 
 section .data
 playlist_magic   dd 0x4C50504D
@@ -84,10 +86,42 @@ playlist_compact:
     ret
 
 playlists_save:
+    sub rsp, 0x28
+    mov dword [rel g_playlist_identity_dirty], 1
+    call playlists_flush
+    test eax, eax
+    jz .save_failed
+    lea rcx, [rel g_playlists_buf]
+    mov edx, [rel g_playlists_save_bytes]
+    call playlist_identity_save
+    jmp .done
+.save_failed:
+    call notify_save_failure
+.done:
+    add rsp, 0x28
+    ret
+
+; FEAT-15 事务调用入口：与 playlists_save 一样更新主文件和配对身份册，
+; 但保存失败不弹窗，返回 eax=0 供调用者恢复内存顺序并在应用内提示。
+playlists_save_no_notify:
+    sub rsp, 0x28
+    mov dword [rel g_playlist_identity_dirty], 1
+    call playlists_flush
+    test eax, eax
+    jz .done
+    lea rcx, [rel g_playlists_buf]
+    mov edx, [rel g_playlists_save_bytes]
+    call playlist_identity_save
+.done:
+    add rsp, 0x28
+    ret
+
+; 把当前歌单内存状态原子写入 playlists.dat。成功返回 1；不弹窗，供事务式调用者
+; 在写失败时恢复内存前像。配对身份册仍由调用者在主文件写成功后单独更新。
+playlists_flush:
     push rdi
     push rsi
     sub rsp, 0x68
-    mov dword [rel g_playlist_identity_dirty], 1
     lea rax, [rel g_playlists_buf]
     mov dword [rax], 0x4C50504D
     mov dword [rax+4], PLAYLIST_VERSION
@@ -133,6 +167,7 @@ playlists_save:
     imul eax, eax, PLAYLIST_REC_SIZE_V2
     add eax, 12
     mov [rsp+0x48], eax
+    mov [rel g_playlists_save_bytes], eax
     call build_playlists_path
     test eax, eax
     jz .save_failed
@@ -141,16 +176,11 @@ playlists_save:
     mov r8d, [rsp+0x48]
     call write_file_atomic
     test eax, eax
-    jnz .legacy_written
-.save_failed:
-    call notify_save_failure
+    jz .save_failed
+    mov eax, 1
     jmp .done
-.legacy_written:
-    ; 旧 v3 已原子落盘后才更新配对侧存。侧存失败返回 0、保留 dirty，
-    ; 新旧摘要不匹配时，残留侧存下次不会被采用。
-    lea rcx, [rel g_playlists_buf]
-    mov edx, [rsp+0x48]
-    call playlist_identity_save
+.save_failed:
+    xor eax, eax
 .done:
     add rsp, 0x68
     pop rsi
@@ -454,17 +484,18 @@ playlist_create_named:
     add rsp, 0x38
     ret
 
-; ecx=歌单索引, edx=曲目索引；返回 1=加入，0=重复/失败
-playlist_add_track:
+; ecx=歌单索引, edx=曲目索引；仅修改内存，不保存、不刷新视图。
+; 返回 1=已加入，0=已存在，-1=索引/容量无效。
+playlist_add_track_raw:
     sub rsp, 0x38
     mov [rsp+0x20], ecx
     mov [rsp+0x24], edx
     cmp ecx, [rel g_user_playlist_count]
-    jae .fail
+    jae .invalid
     cmp edx, TRACK_COUNT
-    jb .fail
+    jb .invalid
     cmp edx, [rel g_track_count]
-    jae .fail
+    jae .invalid
     mov eax, ecx
     shl eax, 8
     lea r8, [rel g_user_playlist_tracks]
@@ -473,14 +504,14 @@ playlist_add_track:
     lea r9, [rel g_user_playlist_counts]
     mov edx, [r9+rcx*4]
     cmp edx, 64
-    jae .fail
+    jae .invalid
     xor eax, eax
 .scan:
     cmp eax, edx
     jge .append
     mov ecx, [r8+rax*4]
     cmp ecx, [rsp+0x24]
-    je .fail
+    je .duplicate
     inc eax
     jmp .scan
 .append:
@@ -490,6 +521,25 @@ playlist_add_track:
     mov ecx, [rsp+0x20]
     lea r9, [rel g_user_playlist_counts]
     mov [r9+rcx*4], edx
+    mov eax, 1
+    add rsp, 0x38
+    ret
+.duplicate:
+    xor eax, eax
+    add rsp, 0x38
+    ret
+.invalid:
+    mov eax, -1
+    add rsp, 0x38
+    ret
+
+; ecx=歌单索引, edx=曲目索引；返回 1=加入，0=重复/其他失败
+playlist_add_track:
+    sub rsp, 0x38
+    mov [rsp+0x20], ecx
+    call playlist_add_track_raw
+    cmp eax, 1
+    jne .not_added
     call playlists_save
     mov eax, [rsp+0x20]
     add eax, VIEW_USER_BASE
@@ -502,7 +552,7 @@ playlist_add_track:
     mov eax, 1
     add rsp, 0x38
     ret
-.fail:
+.not_added:
     xor eax, eax
     add rsp, 0x38
     ret

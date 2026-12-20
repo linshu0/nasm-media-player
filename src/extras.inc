@@ -1,6 +1,8 @@
 ; ============================================================
 ; BASS 音频、文件对话框、动态媒体库、滚轮滚动
 ; ============================================================
+%include "identity_capacity_feedback.inc"
+
 MAX_IMPORTS equ 256
 MAX_TRACKS  equ 256
 ; 旧版（v2.2 及之前）含 12 首内置演示曲目，索引从 12 开始、总槽位 44；仅用于旧数据迁移
@@ -66,6 +68,7 @@ g_pBASS_FXSetParameters resq 1
 g_pBASS_FX_TempoCreate resq 1
 g_pBASS_ChannelGetAttribute resq 1
 g_pBASS_ChannelIsActive resq 1
+g_pBASS_ErrorGetCode resq 1
 
 section .data
 bass_fn_init        db 'BASS_Init', 0
@@ -86,6 +89,7 @@ bass_fn_removefx    db 'BASS_ChannelRemoveFX', 0
 bass_fn_fxsetparams db 'BASS_FXSetParameters', 0
 bass_fn_getattr     db 'BASS_ChannelGetAttribute', 0
 bass_fn_isactive    db 'BASS_ChannelIsActive', 0
+bass_fn_errorget    db 'BASS_ErrorGetCode', 0
 
 bass_api_table:
     dq bass_fn_init,       g_pBASS_Init
@@ -106,7 +110,8 @@ bass_api_table:
     dq bass_fn_fxsetparams, g_pBASS_FXSetParameters
     dq bass_fn_getattr,   g_pBASS_ChannelGetAttribute
     dq bass_fn_isactive,  g_pBASS_ChannelIsActive
-bass_api_count equ 18
+    dq bass_fn_errorget,  g_pBASS_ErrorGetCode
+bass_api_count equ 19
 
 dbl_ten             dq 0x4024000000000000
 float_one           dd 0x3F800000
@@ -254,11 +259,24 @@ bass_init:
     mov qword [rel g_bass_hmod], 0
     mov dword [rel g_eq_fx_handle], 0
 .done:
+    ; 后端初始化失败时，旧播放态不能继续驱动进度、历史或 Timer。
+    cmp dword [rel g_bass_ok], 0
+    jne .return
+    cmp dword [rel g_playing], 0
+    jne .clear_stale_playback
+    cmp dword [rel g_bass_stream], 0
+    jne .clear_stale_playback
+    cmp dword [rel g_fade_active], 0
+    je .return
+.clear_stale_playback:
+    call bass_playback_fail
+.return:
     add rsp, 0x48
     ret
 
 bass_shutdown:
     sub rsp, 0x28
+    mov dword [rel g_playing], 0
     call bass_release_stream
     cmp dword [rel g_bass_ok], 0
     je .after_free
@@ -279,6 +297,8 @@ bass_shutdown:
 
 bass_release_stream:
     sub rsp, 0x28
+    xor ecx, ecx
+    call history_stats_integration_playing_changed
     call fade_reset
     mov eax, [rel g_bass_stream]
     test eax, eax
@@ -371,22 +391,81 @@ bass_open_play_stream:
     add rsp, 0x48
     ret
 
+; Normal entry used by explicit selections.  A timer-driven move sets the
+; one-shot request bit first so the same bounded state machine records whether
+; the recovery began manually or automatically.
 bass_start_current:
+    sub rsp, 0x28
+    mov ecx, F07_FEEDBACK_MANUAL
+    cmp dword [rel g_bass_start_auto_request], 0
+    je .kind_ready
+    mov dword [rel g_bass_start_auto_request], 0
+    xor ecx, ecx
+.kind_ready:
+    call feat07_integration_prepare
+    call bass_start_current_cycle
+    add rsp, 0x28
+    ret
+
+; Natural single-track repeat is an automatic request even though it stays on
+; the same track.  With repeat-one a failure stops after this one real attempt.
+bass_start_current_automatic:
+    sub rsp, 0x28
+    mov ecx, F07_FEEDBACK_AUTOMATIC
+    call feat07_integration_prepare
+    call bass_start_current_cycle
+    add rsp, 0x28
+    ret
+
+; Map BASS_ErrorGetCode into the small FEAT-07 enum.  Open failures also refresh
+; FEAT-02 file state so a missing path is distinguishable from an unreadable or
+; decoder-rejected existing file.  edx=0 open, edx=1 ChannelPlay.
+bass_playback_error_code:
     sub rsp, 0x38
-    cmp dword [rel g_bass_ok], 0
-    je .fail
+    mov [rsp+0x20], edx
+    mov rax, [rel g_pBASS_ErrorGetCode]
+    test rax, rax
+    jz .unknown
+    call rax
+    mov [rsp+0x24], eax
+    cmp dword [rsp+0x20], 0
+    jne .native
+    cmp eax, 2                       ; BASS_ERROR_FILEOPEN
+    jne .native
+    mov ecx, [rel g_current]
+    call file_state_refresh_slot
+    cmp eax, FILE_STATE_MISSING
+    jne .native
+    mov eax, F07_ERROR_FILE_MISSING
+    jmp .done
+.native:
+    mov ecx, [rsp+0x24]
+    mov edx, [rsp+0x20]
+    call feat07_error_from_bass
+    jmp .done
+.unknown:
+    mov eax, F07_ERROR_UNKNOWN
+.done:
+    add rsp, 0x38
+    ret
+
+; The sole real open/ChannelPlay attempt loop.  The cycle must already be
+; prepared by bass_start_current*, or by feat07_integration_recover after a
+; resume-time failure.  It returns only after a real success or bounded stop.
+bass_start_current_cycle:
+    sub rsp, 0x38
+.attempt:
     call bass_release_stream
+    cmp dword [rel g_bass_ok], 0
+    je .backend_failed
     call current_track
     mov rcx, [rax+64]
     test rcx, rcx
-    jz .fail
+    jz .path_missing
     call bass_open_play_stream
     test eax, eax
-    jz .fail
+    jz .open_failed
     mov [rel g_bass_stream], eax
-    mov ecx, [rel g_current]
-    call queue_add_track
-    call history_record_current
     call fade_begin_track
     mov ecx, [rel g_bass_stream]
     call bass_apply_mute
@@ -397,53 +476,128 @@ bass_start_current:
     mov ecx, [rel g_bass_stream]
     xor edx, edx
     call [rel g_pBASS_ChannelPlay]
+    test eax, eax
+    jz .play_failed
+
+    ; Success is the first point at which the history list and statistics may
+    ; change.  Failed candidates above never reach these calls.
+    mov ecx, [rel g_current]
+    call feat07_skip_mark_success
+    call history_stats_integration_begin_current
+    mov ecx, [rel g_current]
+    call queue_add_track
+    call history_record_current
     call fade_start_in
     mov eax, 1
     add rsp, 0x38
     ret
-.fail:
-    ; 无内置演示曲目：流打开失败统一回滚播放状态
+
+.backend_failed:
+    mov dword [rsp+0x20], F07_ERROR_BACKEND
+    jmp .recover
+.path_missing:
+    mov dword [rsp+0x20], F07_ERROR_FILE_MISSING
+    jmp .recover
+.open_failed:
+    xor edx, edx
+    call bass_playback_error_code
+    mov [rsp+0x20], eax
+    jmp .recover
+.play_failed:
+    mov edx, 1
+    call bass_playback_error_code
+    mov [rsp+0x20], eax
+.recover:
+    call bass_playback_fail
+    mov ecx, [rel g_current]
+    mov edx, [rsp+0x20]
+    call feat07_skip_note_failure
+    call feat07_skip_choose_next
+    test eax, eax
+    js .stopped
+    mov [rel g_current], eax
+    mov [rel g_selected], eax
+    mov dword [rel g_pos_tenths], 0
+    mov dword [rel g_playing], 1
+    jmp .attempt
+.stopped:
     mov dword [rel g_playing], 0
     xor eax, eax
     add rsp, 0x38
     ret
 
+; BASS 播放启动失败或后端不可用时统一回滚。保留曲目位置，供用户恢复播放；
+; bass_release_stream 会复位淡入淡出并同步 Timer，避免播放态或 20/200ms 任务空转。
+bass_playback_fail:
+    sub rsp, 0x28
+    call history_stats_integration_failed
+    mov dword [rel g_playing], 0
+    call bass_release_stream
+    xor eax, eax
+    add rsp, 0x28
+    ret
+
 bass_apply_playing:
     sub rsp, 0x28
-    cmp dword [rel g_bass_ok], 0
-    je .done
     cmp dword [rel g_playing], 0
     je .pause
+    cmp dword [rel g_bass_ok], 0
+    je .backend_failed
     mov eax, [rel g_bass_stream]
     test eax, eax
     jz .start
     mov ecx, eax
     xor edx, edx
     call [rel g_pBASS_ChannelPlay]
+    test eax, eax
+    jz .play_failed
     call fade_start_in
+    mov ecx, 1
+    call history_stats_integration_playing_changed
+    mov eax, 1
     jmp .done
 .start:
     call bass_start_current
     jmp .done
 .pause:
+    cmp dword [rel g_bass_ok], 0
+    je .pause_without_stream
     mov eax, [rel g_bass_stream]
     test eax, eax
-    jz .done
+    jz .pause_without_stream
     call fade_start_out
+    xor ecx, ecx
+    call history_stats_integration_playing_changed
+    mov eax, 1
+    jmp .done
+.pause_without_stream:
+    call bass_release_stream
+    xor ecx, ecx
+    call history_stats_integration_playing_changed
+    mov eax, 1
+    jmp .done
+.backend_failed:
+    mov dword [rsp+0x20], F07_ERROR_BACKEND
+    jmp .recover
+.play_failed:
+    mov edx, 1
+    call bass_playback_error_code
+    mov [rsp+0x20], eax
+.recover:
+    call bass_playback_fail
+    mov ecx, [rsp+0x20]
+    mov edx, F07_FEEDBACK_MANUAL
+    call feat07_integration_recover
 .done:
     add rsp, 0x28
     ret
 
 track_selected:
     sub rsp, 0x28
+    call history_stats_integration_finish
     call bass_release_stream
     cmp dword [rel g_playing], 0
     je .done
-    call history_record_current
-    call current_track
-    mov rax, [rax+64]
-    test rax, rax
-    jz .done
     call bass_start_current
 .done:
     add rsp, 0x28
@@ -637,6 +791,81 @@ pick_cover_for_track:
     add rsp, 0x38
     ret
 
+; ecx = DragQueryFileW 返回字符数，rdx = WCHAR 缓冲区，r8d = 含 NUL 的容量。
+; 仅接受 0 < 实际长度 < 容量、声明长度处有 NUL，且前缀内没有提前 NUL 的完整路径。
+drag_query_result_valid:
+    xor eax, eax
+    test ecx, ecx
+    jz .done
+    cmp r8d, 1
+    jbe .done
+    cmp ecx, r8d
+    jae .done
+    movzx r9d, word [rdx+rcx*2]
+    test r9d, r9d
+    jnz .done
+    xor r10d, r10d
+.scan:
+    cmp r10d, ecx
+    jge .valid
+    cmp word [rdx+r10*2], 0
+    je .done
+    inc r10d
+    jmp .scan
+.valid:
+    mov eax, 1
+.done:
+    ret
+
+; rcx=NUL-terminated audio path.  Track one synchronous batch-file attempt.
+; The pre-import duplicate lookup distinguishes a skipped duplicate from a
+; failed capacity/backend/path attempt; a committed new slot is always imported.
+import_batch_audio_path:
+    sub rsp, 0x38
+    mov [rsp+0x20], rcx
+    call import_progress_ui_poll_cancel
+    call import_task_should_cancel
+    test eax, eax
+    jnz .canceled
+    mov rcx, [rsp+0x20]
+    call import_task_begin_file
+    test eax, eax
+    jz .canceled
+    call import_task_record_scanned
+    mov eax, [rel g_track_count]
+    mov [rsp+0x28], eax
+    mov rcx, [rsp+0x20]
+    call find_track_by_path
+    mov [rsp+0x2C], eax
+    mov rcx, [rsp+0x20]
+    call import_audio_path
+    mov eax, [rel g_track_count]
+    cmp eax, [rsp+0x28]
+    jg .imported
+    cmp dword [rsp+0x2C], 0
+    jge .skipped
+    call import_task_record_failed
+    mov eax, IMPORT_TASK_RESULT_FAILED
+    jmp .refresh
+.skipped:
+    call import_task_record_skipped
+    mov eax, IMPORT_TASK_RESULT_SKIPPED
+    jmp .refresh
+.imported:
+    call import_task_record_imported
+    mov eax, IMPORT_TASK_RESULT_IMPORTED
+    jmp .refresh
+.refresh:
+    mov [rsp+0x30], eax
+    call import_progress_ui_refresh
+    mov eax, [rsp+0x30]
+    jmp .done
+.canceled:
+    mov eax, IMPORT_TASK_RESULT_CANCELED
+.done:
+    add rsp, 0x38
+    ret
+
 ; rcx = HDROP
 handle_dropfiles:
     sub rsp, 0x88
@@ -652,17 +881,32 @@ handle_dropfiles:
     jz .finish_no
     mov [rsp+0x24], eax
     mov dword [rel g_folder_depth], 0
+    call import_task_reset
+    call import_progress_ui_begin
     mov dword [rel g_import_silent], 1
     mov dword [rsp+0x28], 0
 .loop:
+    call import_progress_ui_poll_cancel
+    call import_task_should_cancel
+    test eax, eax
+    jnz .finish
     mov eax, [rsp+0x28]
     cmp eax, [rsp+0x24]
     jge .finish
+    ; 首尾哨兵清空，避免失败查询或错误返回长度命中旧路径的终止符。
+    mov word [rel g_open_path], 0
+    mov word [rel g_open_path+32766], 0
     mov rcx, [rsp+0x30]
     mov edx, eax
     lea r8, [rel g_open_path]
     mov r9d, 16384
     call [__imp_DragQueryFileW]
+    mov ecx, eax
+    lea rdx, [rel g_open_path]
+    mov r8d, 16384
+    call drag_query_result_valid
+    test eax, eax
+    jz .next
     lea rcx, [rel g_open_path]
     call [__imp_GetFileAttributesW]
     cmp eax, -1
@@ -674,7 +918,7 @@ handle_dropfiles:
     jmp .next
 .file:
     lea rcx, [rel g_open_path]
-    call import_audio_path
+    call import_batch_audio_path
 .next:
     inc dword [rsp+0x28]
     jmp .loop
@@ -692,10 +936,33 @@ handle_dropfiles:
     add rsp, 0x88
     ret
 
+; ecx=identity_runtime_assign 返回码。仅在手动新曲入库/播放处理结束后调用。
+; 只有 FULL/EXHAUSTED 会显示一次容量警告；其它状态保持既有静默行为。
+identity_capacity_feedback_show_import:
+    sub rsp, 0x38
+    mov [rsp+0x20], ecx
+    call identity_capacity_feedback_classify
+    test eax, eax
+    jz .done
+    mov ecx, eax
+    call identity_capacity_feedback_message
+    test rax, rax
+    jz .done
+    mov [rsp+0x28], rax
+    xor ecx, ecx
+    mov rdx, [rsp+0x28]
+    lea r8, [rel s_app_name]
+    mov r9d, 0x30                    ; MB_OK | MB_ICONWARNING
+    call [__imp_MessageBoxW]
+.done:
+    add rsp, 0x38
+    ret
+
 ; rcx = NUL-terminated file path. Add to the library and start playback.
 import_audio_path:
     sub rsp, 0x98
     mov [rsp+0x28], rcx
+    mov dword [rsp+0x70], 0
     call media_path_fits_storage
     test eax, eax
     jz .path_reject
@@ -749,6 +1016,8 @@ import_audio_path:
     call [rel g_pBASS_StreamCreateFile]
     test eax, eax
     jnz .stream_ok
+    cmp dword [rel g_library_load_preserve], 0
+    jne .placeholder_track
     cmp dword [rel g_import_silent], 0
     jne .done
     xor ecx, ecx
@@ -781,6 +1050,15 @@ import_audio_path:
     mov eax, 1
 .dur_ok:
     mov [rsp+0x38], eax
+    jmp .build_track
+.placeholder_track:
+    ; Startup loading keeps an unreadable/missing library row. BASS could not
+    ; open it, so metadata and duration remain empty while the path and stable
+    ; identity still occupy their normal TRACK slot.
+    mov dword [rsp+0x30], 0
+    mov dword [rsp+0x38], 0
+    mov dword [rsp+0x70], 1
+.build_track:
     mov eax, [rel g_track_count]
     mov [rsp+0x3C], eax
     sub eax, TRACK_COUNT
@@ -847,11 +1125,31 @@ import_audio_path:
     mov rdx, [rsp+0x40]
     mov rdx, [rdx+64]
     call identity_runtime_assign
+    mov [rsp+0x68], eax
     ; 手动单首立即尽力保存；批量路径只记 dirty，由 finish_batch_import 批尾一次保存。
     cmp dword [rel g_import_silent], 0
-    jne .identity_assign_done
+    je .identity_manual_flush
+    mov ecx, eax
+    call identity_capacity_feedback_record_batch
+    jmp .identity_assign_done
+.identity_manual_flush:
     call identity_runtime_flush
 .identity_assign_done:
+    cmp dword [rsp+0x70], 0
+    je .read_available_tags
+    mov rcx, [rsp+0x28]
+    mov rdx, [rsp+0x48]
+    mov r8d, TAG_TITLE_CAPACITY_CHARS
+    call copy_basename
+    mov rcx, [rsp+0x28]
+    call audio_format_label
+    test rax, rax
+    jz .placeholder_done
+    mov rdx, [rsp+0x40]
+    mov [rdx+24], rax
+.placeholder_done:
+    jmp .done
+.read_available_tags:
     mov ecx, [rsp+0x30]
     mov rdx, [rsp+0x40]
     call read_tags_for_stream
@@ -903,7 +1201,6 @@ import_audio_path:
     mov [rel g_selected], eax
     mov dword [rel g_pos_tenths], 0
     mov dword [rel g_playing], 1
-    call history_record_current
     mov ecx, [rel g_visible_rows]
     cmp eax, ecx
     jl .no_scroll
@@ -927,7 +1224,7 @@ import_audio_path:
     mov rcx, [rsp+0x28]
     call bass_open_play_stream
     test eax, eax
-    jz .done
+    jz .playback_open_failed
     jmp .store_play_stream
 .use_source_stream:
     mov eax, [rsp+0x30]
@@ -943,9 +1240,37 @@ import_audio_path:
     mov ecx, [rel g_bass_stream]
     xor edx, edx
     call [rel g_pBASS_ChannelPlay]
+    test eax, eax
+    jz .playback_play_failed
+    call history_stats_integration_begin_current
+    call history_record_current
     call fade_start_in
     call save_library
     call invalidate_window
+    jmp .show_import_capacity_feedback
+.playback_open_failed:
+    xor edx, edx
+    call bass_playback_error_code
+    mov [rsp+0x74], eax
+    jmp .playback_recover
+.playback_play_failed:
+    mov edx, 1
+    call bass_playback_error_code
+    mov [rsp+0x74], eax
+.playback_recover:
+    ; The imported row remains in the library.  Roll back the failed stream,
+    ; then use the same bounded recovery as any explicit playback request.
+    call bass_playback_fail
+    mov ecx, [rsp+0x74]
+    mov edx, F07_FEEDBACK_MANUAL
+    call feat07_integration_recover
+    call save_library
+    call invalidate_window
+.show_import_capacity_feedback:
+    ; 此时新增曲目、播放尝试和旧库保存均已结束；警告只观察 assign 结果，
+    ; 不清除曲目、不回滚播放，也不把警告写成文件损坏或保存失败。
+    mov ecx, [rsp+0x68]
+    call identity_capacity_feedback_show_import
     jmp .done
 .stored_path_fail:
     ; 正常已在打开流前由 media_path_fits_storage 拒绝；仍检查复制结果，
@@ -981,9 +1306,15 @@ parse_cmdline_import:
     mov eax, [rel g_track_count]
     mov [rsp+0x20], eax
     mov dword [rel g_folder_depth], 0
+    call import_task_reset
+    call import_progress_ui_begin
     mov dword [rel g_import_silent], 1
     mov dword [rsp+0x24], 1
 .multi_loop:
+    call import_progress_ui_poll_cancel
+    call import_task_should_cancel
+    test eax, eax
+    jnz .multi_finish
     mov eax, [rsp+0x24]
     cmp eax, [rsp+0x40]
     jge .multi_finish
@@ -1003,7 +1334,7 @@ parse_cmdline_import:
     jmp .multi_next
 .multi_file:
     mov rcx, [rsp+0x28]
-    call import_audio_path
+    call import_batch_audio_path
 .multi_next:
     inc dword [rsp+0x24]
     jmp .multi_loop
@@ -1070,25 +1401,17 @@ mouse_wheel:
     test eax, eax
     jz .done
     js .wheel_down
-    mov eax, -3
-    jmp .wheel_apply
-.wheel_down:
-    mov eax, 3
-.wheel_apply:
-    add eax, [rel g_scroll_top]
-    mov ecx, [rel g_view_count]
-    sub ecx, [rel g_visible_rows]
-    jns .wheel_max_ok
-    xor ecx, ecx
-.wheel_max_ok:
-    test eax, eax
-    jns .wheel_min_ok
     xor eax, eax
-.wheel_min_ok:
-    cmp eax, ecx
-    jle .wheel_store
-    mov eax, ecx
-.wheel_store:
+    jmp .wheel_step
+.wheel_down:
+    mov eax, 1
+.wheel_step:
+    mov dword [rsp+0x20], eax
+    mov ecx, [rel g_view_count]
+    mov edx, [rel g_visible_rows]
+    mov r8d, [rel g_scroll_top]
+    mov r9d, 3
+    call view_scroll_step
     cmp eax, [rel g_scroll_top]
     je .done
     mov [rel g_scroll_top], eax
@@ -1286,6 +1609,7 @@ seek_relative_tenths:
 
 media_stop:
     sub rsp, 0x28
+    call history_stats_integration_finish
     mov dword [rel g_playing], 0
     mov dword [rel g_pos_tenths], 0
     call bass_release_stream

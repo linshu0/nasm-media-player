@@ -56,6 +56,10 @@ build_child_path:
 ; rcx=文件夹路径；递归导入音频文件（最大深度 FOLDER_MAX_DEPTH）
 folder_import_recursive:
     sub rsp, 0x6F8
+    mov [rsp+0x20], rcx
+    call import_task_should_cancel
+    test eax, eax
+    jnz .cancel_before_depth
     inc dword [rel g_folder_depth]
     cmp dword [rel g_folder_depth], FOLDER_MAX_DEPTH
     jle .depth_ok
@@ -63,7 +67,7 @@ folder_import_recursive:
     add rsp, 0x6F8
     ret
 .depth_ok:
-    mov [rsp+0x20], rcx
+    mov rcx, [rsp+0x20]
     call media_path_fits_storage
     test eax, eax
     jz .done
@@ -81,6 +85,10 @@ folder_import_recursive:
     je .done
     mov [rsp+0x28], rax
 .loop:
+    call import_progress_ui_poll_cancel
+    call import_task_should_cancel
+    test eax, eax
+    jnz .full_stop
     ; 修复 F-04：曲目容量已满时立即停止整个目录树遍历
     cmp dword [rel g_track_count], MAX_TRACKS
     jge .full_stop
@@ -114,7 +122,7 @@ folder_import_recursive:
     test rax, rax
     jz .next
     lea rcx, [rsp+0x40]
-    call import_audio_path
+    call import_batch_audio_path
 .next:
     mov rcx, [rsp+0x28]
     lea rdx, [rsp+0x460]
@@ -126,6 +134,9 @@ folder_import_recursive:
     call [__imp_FindClose]
 .done:
     dec dword [rel g_folder_depth]
+    add rsp, 0x6F8
+    ret
+.cancel_before_depth:
     add rsp, 0x6F8
     ret
 
@@ -140,6 +151,8 @@ folder_import_start:
     mov eax, [rel g_track_count]
     mov [rsp+0x28], eax
     mov dword [rel g_folder_depth], 0
+    call import_task_reset
+    call import_progress_ui_begin
     mov dword [rel g_import_silent], 1
     mov rcx, [rsp+0x20]
     call folder_import_recursive

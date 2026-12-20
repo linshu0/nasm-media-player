@@ -8,9 +8,9 @@
 
 | 项目 | 结果 |
 |---|---|
-| 对象 | 2026-12-19 r4 便携发布候选的 `MediaPlayer.exe`（不随本源码仓库分发） |
-| 文件大小 | 177152 字节 |
-| SHA-256 | `9061191c0d67f3cf9d097a06caa89d5885ef31110889b21b90f542512c1fc691` |
+| 对象 | `<PORTABLE_EXE>` |
+| 文件大小 | 176640 字节 |
+| SHA-256 | `436bb654bdb1493e298e05195a052cbed14cd1bef8aac5b21ae77cd314c1dab0` |
 | PE 格式 | COFF-x86-64 / x86_64，64 位 GUI |
 | PE 子系统版本 | 6.0（Vista 基线；这个字段本身不能证明 Vista 可运行） |
 | 调试目录 | DebugRVA/DebugSize 均为 0，与“便携去调试 EXE”相符 |
@@ -20,10 +20,10 @@
 主审计命令：
 
 ```powershell
-& '<LLVM_BIN>\llvm-readobj.exe' --coff-imports --file-headers '<PATH_TO_EXTRACTED_MEDIA_PLAYER_EXE>'
+& '<LLVM_BIN>/llvm-readobj.exe' --coff-imports --file-headers '<PORTABLE_EXE>'
 ```
 
-实际使用 LLVM 23.1.7 的 llvm-readobj.exe 解析 COFF 导入描述符、导入查找表和图头。下表的 DLL 名与函数名由该命令输出直接生成，没有按源码猜测静态导入。Get-FileHash 计算的 SHA-256 与指定值一致。本台账初版审计 r3 便携 EXE；r4 修改队列/历史降级分支后重新解析，r4 的 177152 字节 EXE 仍为同样的 12 个 DLL、166 个导入函数（逐函数集合核对一致），故表仍适用且对象哈希已更新为 r4。
+实际使用 LLVM 23.1.7 的 llvm-readobj.exe 解析 COFF 导入描述符、导入查找表和图头。下表的 DLL 名与函数名由该命令输出直接生成，没有按源码猜测静态导入。Get-FileHash 计算的 SHA-256 与指定值一致。只审计上述 176640 字节对象，没有把 dist 目录中的另一个 EXE 混入台账。
 
 ## 2. 汇总
 
@@ -272,3 +272,4 @@
 ## 8. 未执行事项
 
 本文件的静态台账可以完成。以下仍是未知项，不是失败或通过结论：Windows 10 22H2 x64 实际启动、Windows 11 x64 实际启动、旧 Win10 缺少较新 DPI 导出时的行为、真实混合 DPI、第三方插件缺失/损坏、系统媒体会话/Tray/DWM 外观。可执行的虚拟机验证模板见同目录 WIN10_VM_TEST_MATRIX.md；目前所有用例均为 NOT_RUN。
+

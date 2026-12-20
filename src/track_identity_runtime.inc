@@ -20,6 +20,8 @@ global identity_runtime_prepare_clear, identity_runtime_clear_slots
 global identity_runtime_get_track_id
 global identity_runtime_resolve_id
 global identity_runtime_get_generation, identity_runtime_get_next_id
+global identity_runtime_relink_prepare, identity_runtime_relink_commit
+global identity_runtime_relink_restore
 
 ; 只读诊断变量：由生命周期 API 维护，供界面/后续域接线和隔离测试查询。
 global g_identity_runtime_state, g_identity_runtime_pending_save
@@ -28,6 +30,7 @@ global g_identity_runtime_init_status, g_identity_runtime_new_book
 global g_identity_runtime_save_blocked, g_identity_runtime_save_attempts
 global g_identity_runtime_save_successes, g_identity_runtime_save_failures
 global g_identity_runtime_assign_failures
+global g_identity_runtime_test_fail_relink_save
 
 section .bss
 align 8
@@ -47,6 +50,9 @@ g_identity_runtime_save_attempts    resd 1
 g_identity_runtime_save_successes   resd 1
 g_identity_runtime_save_failures    resd 1
 g_identity_runtime_assign_failures  resd 1
+g_identity_runtime_relink_active      resd 1
+g_identity_runtime_relink_prior_pending resd 1
+g_identity_runtime_test_fail_relink_save resd 1
 
 section .data
 s_track_identity_file:
@@ -97,6 +103,8 @@ identity_runtime_init:
     mov dword [rel g_identity_runtime_save_successes], 0
     mov dword [rel g_identity_runtime_save_failures], 0
     mov dword [rel g_identity_runtime_assign_failures], 0
+    mov dword [rel g_identity_runtime_relink_active], 0
+    mov dword [rel g_identity_runtime_relink_prior_pending], 0
     lea rdi, [rel g_identity_runtime_slot_ids]
     xor eax, eax
     mov ecx, MAX_TRACKS
@@ -308,6 +316,147 @@ identity_runtime_clear_slots:
     mov ecx, MAX_TRACKS
     cld
     rep stosq
+    ret
+
+; Relink 身份册阶段：保存整册前像，专用改绑原 ID，再原子写身份册。
+; 返回 OK 只表示磁盘身份册已就绪，调用者仍须完成 library.dat 后 commit；
+; 失败会在返回前恢复内存前像，旧磁盘册由原子写保持原样。
+identity_runtime_relink_prepare:
+    sub rsp, 0x38
+    mov [rsp+0x20], ecx
+    mov [rsp+0x28], rdx
+    cmp dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_READY
+    jne .unavailable
+    cmp dword [rel g_identity_runtime_relink_active], 0
+    jne .unavailable
+    test rdx, rdx
+    jz .invalid
+    lea rcx, [rel g_identity_runtime_book]
+    lea rdx, [rel g_identity_runtime_snapshot]
+    mov r8d, TRACK_IDENTITY_FILE_SIZE
+    call identity_serialize
+    test eax, eax
+    jnz .done
+    mov eax, [rel g_identity_runtime_pending_save]
+    mov [rel g_identity_runtime_relink_prior_pending], eax
+    mov ecx, [rsp+0x20]
+    lea rdx, [rsp+0x30]
+    call identity_runtime_get_track_id
+    test eax, eax
+    jnz .done
+    lea rcx, [rel g_identity_runtime_book]
+    mov rdx, [rsp+0x30]
+    mov r8, [rsp+0x28]
+    call identity_rebind_path
+    test eax, eax
+    jnz .restore_memory
+    inc dword [rel g_identity_runtime_save_attempts]
+    cmp dword [rel g_identity_runtime_test_fail_relink_save], 0
+    jne .save_failed_test
+    lea rcx, [rel g_identity_runtime_book]
+    lea rdx, [rel g_identity_runtime_path]
+    call identity_save
+    test eax, eax
+    jnz .save_failed
+    mov dword [rel g_identity_runtime_pending_save], 0
+    mov dword [rel g_identity_runtime_relink_active], 1
+    inc dword [rel g_identity_runtime_save_successes]
+    mov dword [rel g_identity_runtime_last_status], TRACK_IDENTITY_OK
+    xor eax, eax
+    jmp .done
+.save_failed_test:
+    mov eax, TRACK_IDENTITY_IO_ERROR
+.save_failed:
+    mov [rsp+0x24], eax
+    inc dword [rel g_identity_runtime_save_failures]
+    mov [rel g_identity_runtime_last_status], eax
+    lea rcx, [rel g_identity_runtime_book]
+    lea rdx, [rel g_identity_runtime_snapshot]
+    mov r8d, TRACK_IDENTITY_FILE_SIZE
+    call identity_deserialize
+    test eax, eax
+    jz .failed_restored
+    mov dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_FAULT
+    mov dword [rel g_identity_runtime_save_blocked], 1
+    jmp .done
+.failed_restored:
+    mov eax, [rsp+0x24]
+    jmp .done
+.restore_memory:
+    mov [rsp+0x24], eax
+    lea rcx, [rel g_identity_runtime_book]
+    lea rdx, [rel g_identity_runtime_snapshot]
+    mov r8d, TRACK_IDENTITY_FILE_SIZE
+    call identity_deserialize
+    test eax, eax
+    jnz .memory_fault
+    mov eax, [rsp+0x24]
+    mov [rel g_identity_runtime_last_status], eax
+    jmp .done
+.memory_fault:
+    mov dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_FAULT
+    mov dword [rel g_identity_runtime_save_blocked], 1
+    mov eax, TRACK_IDENTITY_IO_ERROR
+    jmp .done
+.unavailable:
+.invalid:
+    mov eax, TRACK_IDENTITY_INVALID
+.done:
+    add rsp, 0x38
+    ret
+
+; 两次落盘均成功后结束 Relink 身份事务；之后 pending 不再悬空。
+identity_runtime_relink_commit:
+    cmp dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_READY
+    jne .invalid
+    cmp dword [rel g_identity_runtime_relink_active], 0
+    je .invalid
+    mov dword [rel g_identity_runtime_relink_active], 0
+    mov dword [rel g_identity_runtime_pending_save], 0
+    xor eax, eax
+    ret
+.invalid:
+    mov eax, TRACK_IDENTITY_INVALID
+    ret
+
+; library.dat 失败后的身份册补偿：把前像同时写回磁盘与内存并恢复原 pending。
+identity_runtime_relink_restore:
+    sub rsp, 0x28
+    cmp dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_READY
+    jne .invalid
+    cmp dword [rel g_identity_runtime_relink_active], 0
+    je .invalid
+    inc dword [rel g_identity_runtime_save_attempts]
+    lea rcx, [rel g_identity_runtime_snapshot]
+    lea rdx, [rel g_identity_runtime_path]
+    call identity_save
+    test eax, eax
+    jnz .save_failed
+    lea rcx, [rel g_identity_runtime_book]
+    lea rdx, [rel g_identity_runtime_snapshot]
+    mov r8d, TRACK_IDENTITY_FILE_SIZE
+    call identity_deserialize
+    test eax, eax
+    jnz .memory_fault
+    mov dword [rel g_identity_runtime_relink_active], 0
+    mov eax, [rel g_identity_runtime_relink_prior_pending]
+    mov [rel g_identity_runtime_pending_save], eax
+    inc dword [rel g_identity_runtime_save_successes]
+    xor eax, eax
+    add rsp, 0x28
+    ret
+.save_failed:
+    inc dword [rel g_identity_runtime_save_failures]
+    mov [rel g_identity_runtime_last_status], eax
+.memory_fault:
+    mov dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_FAULT
+    mov dword [rel g_identity_runtime_save_blocked], 1
+    mov eax, TRACK_IDENTITY_IO_ERROR
+    add rsp, 0x28
+    ret
+.invalid:
+    mov eax, TRACK_IDENTITY_INVALID
+    add rsp, 0x28
     ret
 
 ; rcx=槽位，rdx=QWORD 输出。只查询活动槽的内存映射，不访问磁盘。

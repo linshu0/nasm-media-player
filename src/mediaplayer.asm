@@ -35,6 +35,7 @@ IMPORT LocalFree
 IMPORT CreateMutexW
 IMPORT GetLastError
 IMPORT Sleep
+IMPORT GetTickCount64
 ; user32
 ; 修复 10F：SetProcessDpiAwarenessContext / GetDpiForWindow / GetDpiForSystem
 ; 不再静态导入，改为启动时 GetProcAddress 动态解析并提供旧系统回退
@@ -78,6 +79,7 @@ IMPORT LoadCursorW
 IMPORT LoadIconW
 IMPORT ScreenToClient
 IMPORT IsZoomed
+IMPORT IsWindowEnabled
 IMPORT SetForegroundWindow
 IMPORT MessageBoxW
 IMPORT TrackMouseEvent
@@ -95,6 +97,8 @@ IMPORT VirtualAlloc
 IMPORT VirtualFree
 IMPORT CloseClipboard
 IMPORT GetKeyState
+IMPORT GetAsyncKeyState
+IMPORT PeekMessageW
 IMPORT SetCapture
 IMPORT ReleaseCapture
 IMPORT RegisterHotKey
@@ -106,6 +110,7 @@ IMPORT MonitorFromRect
 IMPORT GetMonitorInfoW
 IMPORT wsprintfW
 IMPORT GetOpenFileNameW
+IMPORT GetSaveFileNameW
 IMPORT CreateFileW
 IMPORT ReadFile
 IMPORT SetFilePointer
@@ -118,6 +123,7 @@ IMPORT FindFirstFileW
 IMPORT FindNextFileW
 IMPORT FindClose
 IMPORT GetFileAttributesW
+IMPORT GetFullPathNameW
 IMPORT GetFileSize
 IMPORT DragAcceptFiles
 IMPORT DragQueryFileW
@@ -226,12 +232,29 @@ WM_PAINT        equ 0x000F
 WM_MOUSEMOVE    equ 0x0200
 WM_MOUSEWHEEL   equ 0x020A
 WM_MOUSELEAVE   equ 0x02A3
+WM_KILLFOCUS    equ 0x0008
+WM_CANCELMODE   equ 0x001F
+WM_CAPTURECHANGED equ 0x0215
 WM_COMMAND      equ 0x0111
 WM_LBUTTONDOWN  equ 0x0201
 WM_LBUTTONDBLCLK equ 0x0203
 WM_TIMER        equ 0x0113
 WM_SETTINGCHANGE equ 0x001A
 WM_KEYDOWN      equ 0x0100
+WM_SYSKEYDOWN   equ 0x0104
+VK_RETURN       equ 0x0D
+VK_CONTROL      equ 0x11
+VK_MENU         equ 0x12
+VK_SHIFT        equ 0x10
+VK_ESCAPE       equ 0x1B
+VK_SPACE        equ 0x20
+VK_UP           equ 0x26
+VK_DOWN         equ 0x28
+VK_A            equ 0x41
+VK_Z            equ 0x5A
+VK_F            equ 0x46
+VK_V            equ 0x56
+VK_F5           equ 0x74
 WM_CHAR         equ 0x0102
 WM_IME_CHAR     equ 0x0286
 WM_IME_STARTCOMPOSITION equ 0x010D
@@ -300,6 +323,15 @@ section .data
 ; 单实例互斥体名：Local\MediaPlayer_<数据目录哈希>
 s_mutex_fmt:
     dw 'L','o','c','a','l',0x005C,'M','e','d','i','a','P','l','a','y','e','r','_','%','0','8','X',0
+
+s_app_path_error:
+    dw 0x7A0B, 0x5E8F, 0x8DEF, 0x5F84, 0x65E0, 0x6548, 0x6216, 0x8FC7
+    dw 0x957F, 0xFF0C, 0x65E0, 0x6CD5, 0x5B89, 0x5168, 0x542F, 0x52A8, 0x3002, 0
+
+s_file_state_missing:
+    dw 0x6587, 0x4EF6, 0x4E0D, 0x5B58, 0x5728, 0x0000
+s_file_state_unavailable:
+    dw 0x4E0D, 0x53EF, 0x8BBF, 0x95EE, 0x0000
 
 %define ICON_GLYPH_MAP_COUNT 36
 ; 左列=Fluent/原始码位，右列=MDL2 码位。36 个必需图标逐项审计；
@@ -406,6 +438,9 @@ g_font_icon_14  resq 1
 g_font_icon_16  resq 1
 g_font_icon_18  resq 1
 g_font_icon_20  resq 1
+g_builtin_font_regular_loaded resb 1
+g_builtin_font_medium_loaded  resb 1
+g_builtin_font_bold_loaded    resb 1
 g_icon_face     resq 1
 g_font_probe_face resw 64
 g_ui_face       resb 128
@@ -444,6 +479,7 @@ g_clr_close_hover resd 1
 g_clr_btn_hover resd 1
 
 ; 路径与临时缓冲
+g_app_path_valid resd 1
 g_path_buf      resb MEDIA_PATH_CAPACITY_CHARS*2
 g_font_path     resb MEDIA_PATH_CAPACITY_CHARS*2
 g_time_buf      resb 32
@@ -453,6 +489,7 @@ g_hkey          resq 1
 section .text
 global Entry
 global g_current
+global file_state_scan_tracks
 
 Entry:
     sub rsp, 0x28
@@ -462,6 +499,10 @@ Entry:
     xor ecx, ecx
     call [__imp_GetModuleHandleW]
     mov [rel g_hInst], rax
+    ; 应用目录是所有磁盘与字体路径的共同根；无效时在初始化其它状态前退出。
+    call init_app_path
+    test eax, eax
+    jz .path_fail
     ; 已移除内置演示曲目：曲库初始为空，仅给播放栏写入占位文本
     mov dword [rel g_track_count], 0
     lea rax, [rel g_tracks]
@@ -502,7 +543,6 @@ Entry:
     mov dword [rel g_ab_b], -1
     mov dword [rel g_ab_track], -1
 
-    call init_app_path
     call ensure_single_instance
     test eax, eax
     jz .single_exit
@@ -510,6 +550,7 @@ Entry:
     xor ecx, ecx
     call identity_runtime_init
     call settings_load
+    call history_stats_integration_init
     call load_fonts
     call theme_apply
     call gdiplus_init
@@ -550,8 +591,20 @@ Entry:
     call tray_init
     call bass_init
     call load_library
+    call batch_favorites_load
     call metadata_load
     call lyrics_load
+    call rebuild_view
+    ; First paint uses the already-loaded library cache.  File-state probes
+    ; may touch slow/removable media and must not hold the first track frame.
+    ; The required startup scan still runs exactly once below, before the
+    ; message loop, and the second paint applies grey/missing markers.
+    call layout_update
+    call cover_dispose
+    call invalidate_window
+    mov rcx, [rel g_hwnd]
+    call [__imp_UpdateWindow]
+    call file_state_scan_tracks
     call rebuild_view
     cmp dword [rel g_track_count], TRACK_COUNT
     jle .first_import_done
@@ -564,10 +617,13 @@ Entry:
     call layout_update
     call cover_dispose
     call invalidate_window
+    mov rcx, [rel g_hwnd]
+    call [__imp_UpdateWindow]
     call playlists_load
     call history_load_file
     call search_history_load
     call settings_restore_playback
+    call sleep_timer_reset
     call parse_cmdline_import
     call smtc_init
 %if ENABLE_DESKTOP_LYRICS
@@ -591,16 +647,28 @@ Entry:
     jmp .message_loop
 
 .done:
+    call font_shutdown
     call identity_runtime_tidy
     xor ecx, ecx
     call [__imp_ExitProcess]
 
 .single_exit:
+    call font_shutdown
     call identity_runtime_tidy
     xor ecx, ecx
     call [__imp_ExitProcess]
 
+.path_fail:
+    xor ecx, ecx
+    lea rdx, [rel s_app_path_error]
+    lea r8, [rel s_app_name]
+    mov r9d, 0x10
+    call [__imp_MessageBoxW]
+    mov ecx, 2
+    call [__imp_ExitProcess]
+
 .fail:
+    call font_shutdown
     call identity_runtime_tidy
     xor ecx, ecx
     lea rdx, [rel s_error_start]
@@ -609,6 +677,27 @@ Entry:
     call [__imp_MessageBoxW]
     mov ecx, 1
     call [__imp_ExitProcess]
+
+; Reset all state, then classify only the populated library slots once. This
+; is an explicit startup operation; paint, timers and input never rescan files.
+file_state_scan_tracks:
+    push rbx
+    sub rsp, 0x20
+    call file_state_reset
+    xor ebx, ebx
+.loop:
+    cmp ebx, [rel g_track_count]
+    jge .done
+    cmp ebx, FILE_STATE_SLOT_COUNT
+    jae .done
+    mov ecx, ebx
+    call file_state_refresh_slot
+    inc ebx
+    jmp .loop
+.done:
+    add rsp, 0x20
+    pop rbx
+    ret
 
 ; ============================================================
 ; 注册窗口类 / 创建窗口
@@ -959,34 +1048,85 @@ theme_apply:
 ; ============================================================
 ; 字体：HarmonyOS Sans SC + Segoe Fluent Icons
 ; ============================================================
+; 纯验证函数：rcx=模块名缓冲，edx=GetModuleFileNameW 返回值，r8d=字符容量。
+; eax=1 仅表示返回长度完整、终止符在界内且末尾确有文件名；不读取界外内存。
+module_path_validate:
+    test rcx, rcx
+    jz .invalid
+    test edx, edx
+    jz .invalid
+    test r8d, r8d
+    jz .invalid
+    cmp edx, r8d
+    jae .invalid
+    mov r9d, -1
+    xor eax, eax
+.scan_name:
+    cmp eax, edx
+    jae .check_terminator
+    movzx r10d, word [rcx+rax*2]
+    test r10d, r10d
+    jz .invalid
+    cmp r10d, 0x5C
+    je .record_separator
+    cmp r10d, 0x2F
+    jne .next_char
+.record_separator:
+    mov r9d, eax
+.next_char:
+    inc eax
+    jmp .scan_name
+.check_terminator:
+    cmp word [rcx+rdx*2], 0
+    jne .invalid
+    cmp r9d, -1
+    je .invalid
+    inc r9d
+    cmp r9d, edx
+    jae .invalid
+    mov eax, 1
+    ret
+.invalid:
+    xor eax, eax
+    ret
+
+; 返回值约定：eax=1 表示已验证目录已写入 g_path_buf；0 表示路径不完整或无效。
 init_app_path:
-    sub rsp, 0x28
+    sub rsp, 0x38
+    mov dword [rel g_app_path_valid], 0
     xor ecx, ecx
     lea rdx, [rel g_path_buf]
     mov r8d, MEDIA_PATH_CAPACITY_CHARS
     call [__imp_GetModuleFileNameW]
-    lea rax, [rel g_path_buf]
+    mov [rsp+0x20], eax
+    lea rcx, [rel g_path_buf]
+    mov edx, eax
+    mov r8d, MEDIA_PATH_CAPACITY_CHARS
+    call module_path_validate
+    test eax, eax
+    jz .fail
     lea rdx, [rel g_path_buf]
-.find_end:
-    cmp word [rax], 0
-    je .at_end
-    add rax, 2
-    jmp .find_end
-.at_end:
-    cmp rax, rdx
-    jbe .no_slash
+    mov eax, [rsp+0x20]
+    lea rax, [rdx+rax*2]
 .scan_back:
     cmp rax, rdx
-    jbe .no_slash
+    jbe .fail
     sub rax, 2
     cmp word [rax], 0x5C
     je .have_slash
-    jmp .scan_back
+    cmp word [rax], 0x2F
+    jne .scan_back
 .have_slash:
     add rax, 2
     mov word [rax], 0
-.no_slash:
-    add rsp, 0x28
+    mov dword [rel g_app_path_valid], 1
+    mov eax, 1
+    add rsp, 0x38
+    ret
+.fail:
+    mov word [rel g_path_buf], 0
+    xor eax, eax
+    add rsp, 0x38
     ret
 
 ; ============================================================
@@ -1368,57 +1508,109 @@ resolve_icon_face:
     add rsp, 0x28
     ret
 
+; rcx=字体相对路径，rdx=该字重的 BSS 状态。
+; 已成功注册时直接返回；Add 成功才置位，失败保持 0 以便后续重试。
+font_register_builtin:
+    sub rsp, 0x38
+    mov [rsp+0x20], rcx
+    mov [rsp+0x28], rdx
+    cmp byte [rdx], 0
+    jne .already_loaded
+    lea rcx, [rel g_font_path]
+    lea rdx, [rel g_path_buf]
+    call path_copy
+    test eax, eax
+    jz .failed
+    lea rcx, [rel g_font_path]
+    mov rdx, [rsp+0x20]
+    call path_append
+    test eax, eax
+    jz .failed
+    lea rcx, [rel g_font_path]
+    mov edx, 0x10
+    xor r8d, r8d
+    call [__imp_AddFontResourceExW]
+    test eax, eax
+    jz .failed
+    mov rdx, [rsp+0x28]
+    mov byte [rdx], 1
+.already_loaded:
+    mov eax, 1
+    add rsp, 0x38
+    ret
+.failed:
+    xor eax, eax
+    add rsp, 0x38
+    ret
+
+; rcx=字体相对路径，rdx=该字重的 BSS 状态。Remove 成功才清位；
+; 失败保留状态，后续清理仍会重试，不会在已成功注册时再次 Add。
+font_remove_builtin_one:
+    sub rsp, 0x38
+    mov [rsp+0x20], rcx
+    mov [rsp+0x28], rdx
+    cmp byte [rdx], 0
+    je .nothing_loaded
+    lea rcx, [rel g_font_path]
+    lea rdx, [rel g_path_buf]
+    call path_copy
+    test eax, eax
+    jz .remove_failed
+    lea rcx, [rel g_font_path]
+    mov rdx, [rsp+0x20]
+    call path_append
+    test eax, eax
+    jz .remove_failed
+    lea rcx, [rel g_font_path]
+    mov edx, 0x10
+    xor r8d, r8d
+    call [__imp_RemoveFontResourceExW]
+    test eax, eax
+    jz .remove_failed
+    mov rdx, [rsp+0x28]
+    mov byte [rdx], 0
+.nothing_loaded:
+    mov eax, 1
+    add rsp, 0x38
+    ret
+.remove_failed:
+    xor eax, eax
+    add rsp, 0x38
+    ret
+
+; 三个字重互不影响；某一路失败不会阻止其余资源卸载或下次重试。
+font_remove_builtin_loaded:
+    sub rsp, 0x28
+    lea rcx, [rel s_font_file_regular]
+    lea rdx, [rel g_builtin_font_regular_loaded]
+    call font_remove_builtin_one
+    lea rcx, [rel s_font_file_medium]
+    lea rdx, [rel g_builtin_font_medium_loaded]
+    call font_remove_builtin_one
+    lea rcx, [rel s_font_file_bold]
+    lea rdx, [rel g_builtin_font_bold_loaded]
+    call font_remove_builtin_one
+    add rsp, 0x28
+    ret
+
 load_fonts:
     sub rsp, 0x28
+    ; 直接重入时也先释放旧对象与旧注册，避免覆盖 HFONT 槽或累计资源引用。
+    call font_delete_ui_objects
+    test eax, eax
+    jz .failed
+    call font_remove_builtin_loaded
     call resolve_icon_face
-    ; 注册 Regular
-    lea rcx, [rel g_font_path]
-    lea rdx, [rel g_path_buf]
-    call path_copy
-    test eax, eax
-    jz .skip_regular
-    lea rcx, [rel g_font_path]
-    lea rdx, [rel s_font_file_regular]
-    call path_append
-    test eax, eax
-    jz .skip_regular
-    lea rcx, [rel g_font_path]
-    mov edx, 0x10
-    xor r8d, r8d
-    call [__imp_AddFontResourceExW]
-.skip_regular:
-    ; 注册 Medium
-    lea rcx, [rel g_font_path]
-    lea rdx, [rel g_path_buf]
-    call path_copy
-    test eax, eax
-    jz .skip_medium
-    lea rcx, [rel g_font_path]
-    lea rdx, [rel s_font_file_medium]
-    call path_append
-    test eax, eax
-    jz .skip_medium
-    lea rcx, [rel g_font_path]
-    mov edx, 0x10
-    xor r8d, r8d
-    call [__imp_AddFontResourceExW]
-.skip_medium:
-    ; 注册 Bold
-    lea rcx, [rel g_font_path]
-    lea rdx, [rel g_path_buf]
-    call path_copy
-    test eax, eax
-    jz .skip_bold
-    lea rcx, [rel g_font_path]
-    lea rdx, [rel s_font_file_bold]
-    call path_append
-    test eax, eax
-    jz .skip_bold
-    lea rcx, [rel g_font_path]
-    mov edx, 0x10
-    xor r8d, r8d
-    call [__imp_AddFontResourceExW]
-.skip_bold:
+    ; 每个字重独立注册；缺失或 Add 失败时继续走既有字体回退。
+    lea rcx, [rel s_font_file_regular]
+    lea rdx, [rel g_builtin_font_regular_loaded]
+    call font_register_builtin
+    lea rcx, [rel s_font_file_medium]
+    lea rdx, [rel g_builtin_font_medium_loaded]
+    call font_register_builtin
+    lea rcx, [rel s_font_file_bold]
+    lea rdx, [rel g_builtin_font_bold_loaded]
+    call font_register_builtin
     call font_apply_face
     ; 创建界面字体
     mov ecx, -12
@@ -1501,6 +1693,11 @@ load_fonts:
     mov r8d, 1
     call make_font
     mov [rel g_font_icon_20], rax
+    mov eax, 1
+    add rsp, 0x28
+    ret
+.failed:
+    xor eax, eax
     add rsp, 0x28
     ret
 
@@ -1549,7 +1746,9 @@ make_font:
     add rsp, 0x78
     ret
 
-reload_ui_fonts:
+; 解除 DC 对界面的字体选择并删除全部 HFONT。只有全部删除成功才允许卸载字体资源；
+; 中途失败会保留未成功对象的槽位，下一次重载/退出可继续重试。
+font_delete_ui_objects:
     sub rsp, 0x38
     cmp qword [rel g_mem_dc], 0
     je .deselected
@@ -1574,25 +1773,58 @@ reload_ui_fonts:
     mov rax, [rdx]
     test rax, rax
     jz .deleted
-    mov ecx, [rax]
-    test ecx, ecx
+    mov rcx, [rax]
+    test rcx, rcx
     jz .next
     call [__imp_DeleteObject]
     test eax, eax
     jz .reload_failed
     mov rdx, [rsp+0x20]
     mov rax, [rdx]
-    mov dword [rax], 0
+    mov qword [rax], 0
 .next:
     add qword [rsp+0x20], 8
     jmp .delete_loop
 .deleted:
+    mov eax, 1
+    add rsp, 0x38
+    ret
+.reload_failed:
+    xor eax, eax
+    add rsp, 0x38
+    ret
+
+reload_ui_fonts:
+    sub rsp, 0x28
+    call font_delete_ui_objects
+    test eax, eax
+    jz .reload_failed
+    ; 对象已脱离并删除，之后再移除三个内置字体注册，随后重新注册/创建。
+    call font_remove_builtin_loaded
     call load_fonts
+    test eax, eax
+    jz .reload_failed
 %if ENABLE_DESKTOP_LYRICS
     call desktop_lyrics_refresh
 %endif
+    mov eax, 1
+    add rsp, 0x28
+    ret
 .reload_failed:
-    add rsp, 0x38
+    xor eax, eax
+    add rsp, 0x28
+    ret
+
+; 退出时由主窗口 WM_DESTROY 调用；函数可重复调用。
+font_shutdown:
+    sub rsp, 0x28
+    call font_delete_ui_objects
+    test eax, eax
+    jz .done
+    call font_remove_custom_loaded
+    call font_remove_builtin_loaded
+.done:
+    add rsp, 0x28
     ret
 
 ; ============================================================
@@ -1915,6 +2147,215 @@ current_track:
     add rax, rdx
     ret
 
+; eax = g_selected 在当前 g_view_order 中的 0 起位置；不在当前视图返回 -1。
+keyboard_selected_view_index:
+    sub rsp, 0x38
+    mov dword [rsp+0x20], 0
+    mov eax, [rel g_selected]
+    mov [rsp+0x24], eax
+    mov eax, [rel g_view_count]
+    test eax, eax
+    jle .not_found
+    cmp eax, MAX_TRACKS
+    jbe .count_ok
+    mov eax, MAX_TRACKS
+.count_ok:
+    mov [rsp+0x28], eax
+.find:
+    mov ecx, [rsp+0x20]
+    cmp ecx, [rsp+0x28]
+    jge .not_found
+    call view_index_to_track
+    cmp eax, [rsp+0x24]
+    je .found
+    inc dword [rsp+0x20]
+    jmp .find
+.found:
+    mov eax, [rsp+0x20]
+    add rsp, 0x38
+    ret
+.not_found:
+    mov eax, -1
+    add rsp, 0x38
+    ret
+
+; ecx = -1（上）/ +1（下）。只移动列表焦点并按需滚动，不启动或切换播放。
+keyboard_move_selection:
+    sub rsp, 0x38
+    mov [rsp+0x20], ecx
+    call keyboard_selected_view_index
+    mov [rsp+0x24], eax
+    mov edx, [rel g_view_count]
+    test edx, edx
+    jle .done
+    cmp edx, MAX_TRACKS
+    jbe .count_ok
+    mov edx, MAX_TRACKS
+.count_ok:
+    mov [rsp+0x28], edx
+    mov eax, [rsp+0x24]
+    test eax, eax
+    jns .clamp
+    cmp dword [rsp+0x20], 0
+    jg .pick_first
+    mov eax, edx
+    dec eax
+    jmp .index_ready
+.pick_first:
+    xor eax, eax
+    jmp .index_ready
+.clamp:
+    add eax, [rsp+0x20]
+    test eax, eax
+    jns .upper
+    xor eax, eax
+.upper:
+    cmp eax, edx
+    jl .index_ready
+    mov eax, edx
+    dec eax
+.index_ready:
+    mov [rsp+0x2C], eax
+    mov ecx, eax
+    call view_index_to_track
+    test eax, eax
+    js .done
+    cmp eax, [rel g_selected]
+    je .done
+    mov [rel g_selected], eax
+
+    mov ecx, [rel g_view_count]
+    mov edx, [rel g_visible_rows]
+    mov r8d, [rel g_scroll_top]
+    mov r9d, [rsp+0x2C]
+    call view_ensure_visible
+    mov [rel g_scroll_top], eax
+.redraw:
+    call invalidate_rows_region
+.done:
+    add rsp, 0x38
+    ret
+
+; Enter：g_selected 必须仍在当前列表；成功启动时设为当前曲目并置播放态。
+keyboard_play_selected:
+    sub rsp, 0x28
+    call keyboard_selected_view_index
+    test eax, eax
+    js .done
+    mov eax, [rel g_selected]
+    mov [rel g_current], eax
+    mov dword [rel g_pos_tenths], 0
+    mov dword [rel g_playing], 1
+    call track_selected
+    call invalidate_window
+.done:
+    add rsp, 0x28
+    ret
+
+keyboard_focus_search:
+    sub rsp, 0x28
+    mov dword [rel g_search_active], 1
+    mov rcx, [rel g_hwnd]
+    call [__imp_SetFocus]
+    call invalidate_window
+    add rsp, 0x28
+    ret
+
+; 主窗口非编辑态的基础键。ecx=VK；edx=1 Ctrl/2 Alt/4 Shift；r8d=lParam。
+; eax=1 表示消费消息；0 返回 DefWindowProc。
+main_keydown:
+    sub rsp, 0x38
+    mov [rsp+0x20], ecx
+    mov [rsp+0x24], edx
+    test edx, edx
+    jnz .with_modifiers
+    cmp ecx, VK_UP
+    je .up
+    cmp ecx, VK_DOWN
+    je .down
+    cmp ecx, VK_A
+    je .bare_a
+    cmp ecx, VK_RETURN
+    je .enter
+    cmp ecx, VK_SPACE
+    je .space
+    cmp ecx, VK_ESCAPE
+    je .escape
+    jmp .unhandled
+.with_modifiers:
+    cmp edx, 1
+    jne .unhandled
+    cmp ecx, VK_Z
+    je .ctrl_z
+    cmp ecx, VK_F
+    je .ctrl_f
+    cmp ecx, VK_A
+    jne .unhandled
+    test r8d, 0x40000000
+    jnz .handled
+    cmp dword [rel g_multi_select], 0
+    je .unhandled
+    call batch_select_all
+    jmp .handled
+.ctrl_z:
+    test r8d, 0x40000000
+    jnz .handled
+    cmp dword [rel g_multi_select], 0
+    je .unhandled
+    cmp dword [rel g_batch_undo_available], 0
+    je .unhandled
+    call batch_undo_last
+    jmp .handled
+.ctrl_f:
+    test r8d, 0x40000000
+    jnz .handled
+    call keyboard_focus_search
+    jmp .handled
+.bare_a:
+    ; 保留批量模式既有的 A 全选行为，规则与新 Ctrl+A 一致。
+    test r8d, 0x40000000
+    jnz .handled
+    cmp dword [rel g_multi_select], 0
+    je .unhandled
+    call batch_select_all
+    jmp .handled
+.up:
+    mov ecx, -1
+    call keyboard_move_selection
+    jmp .handled
+.down:
+    mov ecx, 1
+    call keyboard_move_selection
+    jmp .handled
+.enter:
+    test r8d, 0x40000000
+    jnz .handled
+    call keyboard_play_selected
+    jmp .handled
+.space:
+    test r8d, 0x40000000
+    jnz .handled
+    call toggle_play_sim
+    call invalidate_window
+    jmp .handled
+.escape:
+    cmp dword [rel g_multi_select], 0
+    je .escape_normal
+    call batch_exit_mode
+    jmp .handled
+.escape_normal:
+    cmp dword [rel g_view], VIEW_SETTINGS
+    jne .unhandled
+    call close_settings_page
+.handled:
+    mov eax, 1
+    add rsp, 0x38
+    ret
+.unhandled:
+    xor eax, eax
+    add rsp, 0x38
+    ret
+
 
 WndProc:
     push rbx
@@ -1942,6 +2383,12 @@ WndProc:
     je .erase
     cmp r13d, WM_SIZE
     je .size
+    cmp r13d, WM_KILLFOCUS
+    je .killfocus
+    cmp r13d, WM_CANCELMODE
+    je .cancelmode
+    cmp r13d, WM_CAPTURECHANGED
+    je .capturechanged
     cmp r13d, WM_PAINT
     je .paint
     cmp r13d, WM_MOUSEMOVE
@@ -1982,6 +2429,8 @@ WndProc:
     je .ime_setcontext
     cmp r13d, WM_KEYDOWN
     je .keydown
+    cmp r13d, WM_SYSKEYDOWN
+    je .syskeydown
     cmp r13d, WM_APPCOMMAND
     je .appcommand
     cmp r13d, WM_HOTKEY
@@ -2104,6 +2553,15 @@ WndProc:
     call [__imp_InvalidateRect]
     xor eax, eax
     jmp .ret
+.killfocus:
+.cancelmode:
+    call drag_reorder_ui_cancel
+    xor eax, eax
+    jmp .ret
+.capturechanged:
+    call drag_reorder_ui_capture_lost
+    xor eax, eax
+    jmp .ret
 .paint:
     call paint_root
     xor eax, eax
@@ -2113,6 +2571,12 @@ WndProc:
     xor eax, eax
     jmp .ret
 .mousewheel:
+    cmp dword [rel g_drag_reorder_ui], 0
+    je .mousewheel_normal
+    call drag_reorder_ui_cancel
+    xor eax, eax
+    jmp .ret
+.mousewheel_normal:
     call layout_update
     call mouse_wheel
     xor eax, eax
@@ -2143,6 +2607,11 @@ WndProc:
     xor eax, eax
     jmp .ret
 .lbuttonup:
+    cmp dword [rel g_drag_reorder_ui], 0
+    je .lbu_col_check
+    call drag_reorder_ui_mouse_up
+    jmp .lbu_done
+.lbu_col_check:
     cmp dword [rel g_col_drag], 0
     je .lbu_volume_check
     mov dword [rel g_col_drag], 0
@@ -2172,6 +2641,12 @@ WndProc:
     xor eax, eax
     jmp .ret
 .rclick:
+    cmp dword [rel g_drag_reorder_ui], 0
+    je .rclick_normal
+    call drag_reorder_ui_cancel
+    xor eax, eax
+    jmp .ret
+.rclick_normal:
     movsx ecx, r15w
     call dpi_unscale_value
     mov r10d, eax
@@ -2204,48 +2679,107 @@ WndProc:
     xor eax, eax
     jmp .ret
 .keydown:
-    cmp r14d, 0x1B
-    jne .key_ctrl_a
-    cmp dword [rel g_multi_select], 0
-    je .key_esc_normal
-    call batch_exit_mode
+    cmp r14d, VK_ESCAPE
+    jne .keydown_capture
+    cmp dword [rel g_drag_reorder_ui], 0
+    je .keydown_capture
+    call drag_reorder_ui_cancel
     xor eax, eax
     jmp .ret
-.key_esc_normal:
-    cmp dword [rel g_view], VIEW_SETTINGS
-    jne .def
-    cmp dword [rel g_search_active], 0
-    jne .def
-    call close_settings_page
-    xor eax, eax
-    jmp .ret
-.key_ctrl_a:
-    cmp r14d, 0x41
-    jne .key_space
-    cmp dword [rel g_multi_select], 0
-    je .key_space
-    call batch_select_all
-    xor eax, eax
-    jmp .ret
-.key_space:
-    cmp r14d, 0x20
-    jne .key_paste
-    cmp dword [rel g_search_active], 0
-    jne .def
-    call toggle_play_sim
+.keydown_capture:
+    mov ecx, r14d
+    mov edx, r15d
+    call hotkey_capture_handle_window_key
+    test eax, eax
+    jz .keydown_normal
     call invalidate_window
     xor eax, eax
     jmp .ret
+.keydown_normal:
+    cmp r14d, VK_F5
+    je .key_refresh
 .key_paste:
-    cmp r14d, 0x56
-    jne .def
+    cmp r14d, VK_V
+    jne .key_main_gate
     cmp dword [rel g_search_active], 0
-    je .def
-    mov ecx, 0x11
+    je .key_main_gate
+    mov rcx, r12
+    call [__imp_IsWindowEnabled]
+    test eax, eax
+    jz .def
+    mov ecx, VK_CONTROL
     call [__imp_GetKeyState]
     test eax, 0x8000
     jz .def
     call search_paste
+    xor eax, eax
+    jmp .ret
+.syskeydown:
+    mov ecx, r14d
+    mov edx, r15d
+    call hotkey_capture_handle_window_key
+    test eax, eax
+    jz .def
+    call invalidate_window
+    xor eax, eax
+    jmp .ret
+.key_main_gate:
+    mov rcx, r12
+    call [__imp_IsWindowEnabled]
+    test eax, eax
+    jz .def
+    cmp dword [rel g_search_active], 0
+    je .key_main_modifiers
+    cmp r14d, VK_ESCAPE
+    jne .def
+    call search_clear_state
+    call search_refresh
+    xor eax, eax
+    jmp .ret
+.key_main_modifiers:
+    xor ebx, ebx
+    mov ecx, VK_CONTROL
+    call [__imp_GetKeyState]
+    test eax, 0x8000
+    jz .key_mod_alt
+    or ebx, 1
+.key_mod_alt:
+    mov ecx, VK_MENU
+    call [__imp_GetKeyState]
+    test eax, 0x8000
+    jz .key_mod_shift
+    or ebx, 2
+.key_mod_shift:
+    mov ecx, VK_SHIFT
+    call [__imp_GetKeyState]
+    test eax, 0x8000
+    jz .key_dispatch
+    or ebx, 4
+.key_dispatch:
+    mov ecx, r14d
+    mov edx, ebx
+    mov r8d, r15d
+    call main_keydown
+    test eax, eax
+    jz .def
+    xor eax, eax
+    jmp .ret
+.key_refresh:
+    ; FEAT-02/F5: only an enabled, non-editing main window may refresh cached
+    ; file state.  Ignore auto-repeat and preserve all navigation/playback data.
+    cmp r14d, VK_F5
+    jne .def
+    test r15d, 0x40000000
+    jnz .key_refresh_done
+    cmp dword [rel g_search_active], 0
+    jne .key_refresh_done
+    mov rcx, r12
+    call [__imp_IsWindowEnabled]
+    test eax, eax
+    jz .key_refresh_done
+    call file_state_scan_tracks
+    call invalidate_window
+.key_refresh_done:
     xor eax, eax
     jmp .ret
 .char:
@@ -2322,11 +2856,11 @@ WndProc:
     mov [rel g_dbg_last_hotkey], eax
     inc dword [rel g_dbg_hotkey_count]
     cmp eax, 1
-    je .hk_toggle
-    cmp eax, 2
-    je .hk_next
-    cmp eax, 3
     je .hk_prev
+    cmp eax, 2
+    je .hk_toggle
+    cmp eax, 3
+    je .hk_next
     cmp eax, 4
     je .hk_stop
     jmp .def
@@ -2374,6 +2908,8 @@ WndProc:
     xor eax, eax
     jmp .ret
 .destroy:
+    call drag_reorder_ui_capture_lost
+    call history_stats_integration_shutdown
     call timer_shutdown
 %if ENABLE_DESKTOP_LYRICS
     call desktop_lyrics_shutdown
@@ -2390,6 +2926,7 @@ WndProc:
     call gdiplus_shutdown
     call tray_shutdown
     call paint_buffer_free
+    call font_shutdown
     call media_hotkeys_shutdown
     xor ecx, ecx
     call [__imp_PostQuitMessage]
@@ -2498,24 +3035,11 @@ layout_update:
     mov ecx, r9d
 .view_order_valid:
     mov [rel g_view_count], ecx
-    mov r9d, [rel g_visible_rows]
-    test r9d, r9d
-    jle .max_scroll_zero
-    sub ecx, eax
-    jns .max_scroll_ok
-.max_scroll_zero:
-    xor ecx, ecx
-.max_scroll_ok:
-    mov eax, [rel g_scroll_top]
-    test eax, eax
-    jns .scroll_nonnegative
-    xor eax, eax
+    mov ecx, [rel g_view_count]
+    mov edx, [rel g_visible_rows]
+    mov r8d, [rel g_scroll_top]
+    call view_clamp_scroll
     mov [rel g_scroll_top], eax
-.scroll_nonnegative:
-    cmp eax, ecx
-    jle .scroll_ok
-    mov [rel g_scroll_top], ecx
-.scroll_ok:
     mov eax, [rel g_centerX]
     add eax, [rel g_centerW]
     sub eax, 14
@@ -2835,6 +3359,441 @@ col_drag_update:
     add rsp, 0x58
     ret
 
+; ============================================================
+; FEAT-15 拖动排序窗口协调（纯顺序模型见 drag_reorder.inc）
+; ============================================================
+
+drag_reorder_clear_failure:
+    sub rsp, 0x28
+    cmp dword [rel g_drag_reorder_failed], 0
+    je .done
+    mov dword [rel g_drag_reorder_failed], 0
+    call invalidate_window
+.done:
+    add rsp, 0x28
+    ret
+
+; ecx=按下 x，edx=按下 y，r8d=源视图槽位；eax=1 已进入按下态。
+; 只有底层数组与未筛选/未排序视图逐槽一致时才启用，避免移动错行。
+drag_reorder_ui_begin:
+    sub rsp, 0x38
+    mov [rsp+0x20], ecx
+    mov [rsp+0x24], edx
+    mov [rsp+0x28], r8d
+    cmp dword [rel g_drag_reorder_ui], 0
+    jne .no
+    cmp dword [rel g_multi_select], 0
+    jne .no
+    cmp dword [rel g_sort_mode], 0
+    jne .no
+    cmp dword [rel g_search_len], 0
+    jne .no
+    cmp dword [rel g_col_drag], 0
+    jne .no
+    cmp dword [rel g_volume_drag], 0
+    jne .no
+    cmp dword [rel g_seek_drag], 0
+    jne .no
+    mov ecx, [rel g_view]
+    mov [rsp+0x2C], ecx
+    cmp ecx, VIEW_QUEUE
+    jne .check_playlist
+    mov edx, [rel g_queue_count]
+    cmp edx, [rel g_view_count]
+    jne .no
+    jmp .count_ready
+.check_playlist:
+    mov eax, ecx
+    sub eax, VIEW_USER_BASE
+    test eax, eax
+    js .no
+    cmp eax, MAX_USER_PLAYLISTS
+    jae .no
+    cmp eax, [rel g_user_playlist_count]
+    jae .no
+    lea r9, [rel g_user_playlist_counts]
+    mov edx, [r9+rax*4]
+    cmp edx, [rel g_view_count]
+    jne .no
+.count_ready:
+    test edx, edx
+    jle .no
+    mov [rsp+0x30], edx
+    cmp dword [rel g_view], VIEW_QUEUE
+    jne .duplicate_checked
+    lea rcx, [rel g_queue_order]
+    call drag_reorder_has_duplicate
+    test eax, eax
+    jnz .no
+.duplicate_checked:
+    mov ecx, [rsp+0x28]
+    test ecx, ecx
+    js .no
+    cmp ecx, [rsp+0x30]
+    jae .no
+    mov ecx, [rel g_view]
+    mov edx, [rsp+0x28]
+    mov r8d, [rsp+0x30]
+    call drag_reorder_start
+    test eax, eax
+    jz .no
+    lea rdx, [rel g_view_order]
+    mov ecx, [rsp+0x28]
+    mov eax, [rdx+rcx*4]
+    mov [rel g_drag_reorder_source_track], eax
+    mov eax, [rsp+0x20]
+    mov [rel g_drag_reorder_start_x], eax
+    mov eax, [rsp+0x24]
+    mov [rel g_drag_reorder_start_y], eax
+    mov dword [rel g_drag_reorder_failed], 0
+    mov dword [rel g_drag_reorder_ui], 1
+    mov rcx, [rel g_hwnd]
+    call [__imp_SetCapture]
+    mov eax, 1
+    jmp .done
+.no:
+    xor eax, eax
+.done:
+    add rsp, 0x38
+    ret
+
+; edx=当前未缩放的鼠标 y；eax=可见行带内最接近的原始列表插入边界。
+drag_reorder_pointer_slot:
+    mov r8d, [rel g_visible_rows]
+    test r8d, r8d
+    jle .use_scroll
+    mov r9d, [rel g_row_h]
+    test r9d, r9d
+    jle .use_scroll
+    mov r10d, r8d
+    imul r10d, r9d
+    mov eax, edx
+    sub eax, [rel g_rowStartY]
+    test eax, eax
+    jns .above_ok
+    xor eax, eax
+.above_ok:
+    cmp eax, r10d
+    jle .below_ok
+    mov eax, r10d
+.below_ok:
+    xor edx, edx
+    div r9d
+    mov r8d, eax
+    shr r9d, 1
+    cmp edx, r9d
+    jl .row_ready
+    inc r8d
+.row_ready:
+    mov eax, [rel g_scroll_top]
+    add eax, r8d
+    jmp .clamp
+.use_scroll:
+    mov eax, [rel g_scroll_top]
+.clamp:
+    test eax, eax
+    jns .lower_ok
+    xor eax, eax
+.lower_ok:
+    cmp eax, [rel g_drag_reorder_row_count]
+    jle .done
+    mov eax, [rel g_drag_reorder_row_count]
+.done:
+    ret
+
+; ecx=x，edx=y。移动超过系统拖动阈值后把指针位置映射成插入边界并重绘。
+drag_reorder_ui_mouse_move:
+    sub rsp, 0x38
+    mov [rsp+0x20], ecx
+    mov [rsp+0x24], edx
+    cmp dword [rel g_drag_reorder_ui], 1
+    jne .dragging
+    mov eax, ecx
+    sub eax, [rel g_drag_reorder_start_x]
+    test eax, eax
+    jns .dx_ok
+    neg eax
+.dx_ok:
+    mov r8d, edx
+    sub r8d, [rel g_drag_reorder_start_y]
+    test r8d, r8d
+    jns .dy_ok
+    neg r8d
+.dy_ok:
+    cmp eax, 4
+    jae .activate
+    cmp r8d, 4
+    jb .done
+.activate:
+    mov dword [rel g_drag_reorder_ui], 2
+.dragging:
+    cmp dword [rel g_drag_reorder_ui], 2
+    jne .done
+    mov edx, [rsp+0x24]
+    call drag_reorder_pointer_slot
+    mov [rsp+0x28], eax
+    mov ecx, eax
+    mov r8d, [rel g_drag_reorder_insert]
+    mov [rsp+0x2C], r8d
+    call drag_reorder_update
+    test eax, eax
+    js .done
+    cmp eax, [rsp+0x2C]
+    je .done
+    call invalidate_rows_region
+.done:
+    add rsp, 0x38
+    ret
+
+; 用户取消/失焦：清模型、释放本特征持有的捕获并清除指示线。
+drag_reorder_ui_cancel:
+    sub rsp, 0x28
+    cmp dword [rel g_drag_reorder_ui], 0
+    je .inactive
+    call drag_reorder_cancel
+    mov dword [rel g_drag_reorder_ui], 0
+    call [__imp_ReleaseCapture]
+    call invalidate_rows_region
+    mov eax, 1
+    jmp .done
+.inactive:
+    xor eax, eax
+.done:
+    add rsp, 0x28
+    ret
+
+; WM_CAPTURECHANGED 表示捕获已被别的组件取得，此时绝不反向 ReleaseCapture。
+drag_reorder_ui_capture_lost:
+    sub rsp, 0x28
+    cmp dword [rel g_drag_reorder_ui], 0
+    je .done
+    call drag_reorder_cancel
+    mov dword [rel g_drag_reorder_ui], 0
+    call invalidate_rows_region
+.done:
+    add rsp, 0x28
+    ret
+
+; 抬起：未越过阈值按普通单击激活该行；真正拖动才提交；其它情况均不保存。
+drag_reorder_ui_mouse_up:
+    sub rsp, 0x38
+    mov eax, [rel g_drag_reorder_ui]
+    test eax, eax
+    jz .done
+    cmp eax, 1
+    je .plain_click
+    call drag_reorder_commit
+    mov [rsp+0x20], eax
+    mov [rsp+0x24], edx
+    mov dword [rel g_drag_reorder_ui], 0
+    call [__imp_ReleaseCapture]
+    call invalidate_rows_region
+    cmp dword [rsp+0x24], 0
+    je .done
+    mov ecx, [rsp+0x20]
+    call drag_reorder_ui_apply
+    jmp .done
+.plain_click:
+    call drag_reorder_cancel
+    mov dword [rel g_drag_reorder_ui], 0
+    call [__imp_ReleaseCapture]
+    call invalidate_rows_region
+    mov eax, [rel g_drag_reorder_source_track]
+    test eax, eax
+    js .done
+    cmp eax, [rel g_track_count]
+    jae .done
+    mov [rel g_current], eax
+    mov [rel g_selected], eax
+    mov dword [rel g_pos_tenths], 0
+    call track_selected
+    call invalidate_window
+.done:
+    add rsp, 0x38
+    ret
+
+; ecx=纯模型提交的最终槽位；先备份，再移动并事务落盘。
+; 失败恢复顺序/当前 ID/选择 ID/滚动位置，返回 eax=0 并保留应用内提示。
+drag_reorder_ui_apply:
+    sub rsp, 0x68
+    mov [rsp+0x20], ecx
+    mov eax, [rel g_drag_reorder_view]
+    mov [rsp+0x28], eax
+    cmp eax, [rel g_view]
+    jne .reject
+    mov ecx, [rel g_drag_reorder_source]
+    mov [rsp+0x2C], ecx
+    mov edx, [rel g_drag_reorder_row_count]
+    mov [rsp+0x24], edx
+    cmp eax, VIEW_QUEUE
+    jne .playlist_array
+    cmp edx, [rel g_queue_count]
+    jne .reject
+    lea rax, [rel g_queue_order]
+    mov [rsp+0x48], rax
+    jmp .array_ready
+.playlist_array:
+    sub eax, VIEW_USER_BASE
+    test eax, eax
+    js .reject
+    cmp eax, MAX_USER_PLAYLISTS
+    jae .reject
+    cmp eax, [rel g_user_playlist_count]
+    jae .reject
+    lea r9, [rel g_user_playlist_counts]
+    cmp edx, [r9+rax*4]
+    jne .reject
+    shl eax, 8
+    lea rax, [rel g_user_playlist_tracks]
+    mov r9d, [rel g_drag_reorder_view]
+    sub r9d, VIEW_USER_BASE
+    shl r9d, 8
+    add rax, r9
+    mov [rsp+0x48], rax
+.array_ready:
+    mov r10, [rsp+0x48]
+    xor r8d, r8d
+.backup_loop:
+    cmp r8d, [rsp+0x24]
+    jge .snapshot
+    mov r9d, [r10+r8*4]
+    lea rax, [rel g_drag_reorder_backup]
+    mov [rax+r8*4], r9d
+    inc r8d
+    jmp .backup_loop
+.snapshot:
+    mov eax, [rel g_current]
+    mov [rel g_drag_reorder_old_current], eax
+    mov eax, [rel g_selected]
+    mov [rel g_drag_reorder_old_selected], eax
+    mov eax, [rel g_scroll_top]
+    mov [rel g_drag_reorder_old_scroll], eax
+    mov eax, [rel g_queue_dirty]
+    mov [rel g_drag_reorder_old_qdirty], eax
+    cmp dword [rsp+0x28], VIEW_QUEUE
+    jne .move
+    mov dword [rel g_queue_dirty], 1
+.move:
+    mov rcx, [rsp+0x48]
+    mov edx, [rsp+0x24]
+    mov r8d, [rsp+0x2C]
+    mov r9d, [rsp+0x20]
+    call drag_reorder_move_range
+    test eax, eax
+    jz .reject_after_dirty
+    cmp dword [rsp+0x28], VIEW_QUEUE
+    jne .save_playlist
+    call queue_save_file_no_notify
+    jmp .saved
+.save_playlist:
+    call playlists_save_no_notify
+.saved:
+    test eax, eax
+    jz .restore
+    call rebuild_view
+    call layout_update
+    call invalidate_window
+    mov eax, 1
+    jmp .done
+.reject_after_dirty:
+    cmp dword [rsp+0x28], VIEW_QUEUE
+    jne .reject
+    mov eax, [rel g_drag_reorder_old_qdirty]
+    mov [rel g_queue_dirty], eax
+.reject:
+    xor eax, eax
+    jmp .done
+.restore:
+    mov r10, [rsp+0x48]
+    xor r8d, r8d
+.restore_loop:
+    cmp r8d, [rsp+0x24]
+    jge .restore_ids
+    lea rax, [rel g_drag_reorder_backup]
+    mov r9d, [rax+r8*4]
+    mov [r10+r8*4], r9d
+    inc r8d
+    jmp .restore_loop
+.restore_ids:
+    mov eax, [rel g_drag_reorder_old_current]
+    mov [rel g_current], eax
+    mov eax, [rel g_drag_reorder_old_selected]
+    mov [rel g_selected], eax
+    mov eax, [rel g_drag_reorder_old_scroll]
+    mov [rel g_scroll_top], eax
+    cmp dword [rsp+0x28], VIEW_QUEUE
+    jne .failed_view
+    mov eax, [rel g_drag_reorder_old_qdirty]
+    mov [rel g_queue_dirty], eax
+.failed_view:
+    mov eax, [rsp+0x28]
+    mov [rel g_drag_reorder_failed_view], eax
+    mov dword [rel g_drag_reorder_failed], 1
+    call rebuild_view
+    call layout_update
+    call invalidate_window
+    xor eax, eax
+.done:
+    add rsp, 0x68
+    ret
+
+; 在列表行之后覆盖绘制：拖动时显示插入线，保存失败时显示非模态提示。
+drag_reorder_draw_overlay:
+    sub rsp, 0x28
+    cmp dword [rel g_drag_reorder_ui], 2
+    jne .failure
+    cmp dword [rel g_drag_reorder_active], 0
+    je .failure
+    cmp dword [rel g_drag_reorder_changed], 0
+    je .failure
+    mov eax, [rel g_drag_reorder_insert]
+    cmp eax, [rel g_scroll_top]
+    jl .failure
+    mov ecx, [rel g_scroll_top]
+    add ecx, [rel g_visible_rows]
+    cmp eax, ecx
+    jg .failure
+    sub eax, [rel g_scroll_top]
+    imul eax, [rel g_row_h]
+    add eax, [rel g_rowStartY]
+    dec eax
+    mov rcx, [rel g_centerX]
+    add ecx, 6
+    mov edx, eax
+    mov r8d, [rel g_centerW]
+    sub r8d, 12
+    mov r9d, 2
+    mov r10d, [rel g_clr_accent]
+    call fill_rect
+.failure:
+    cmp dword [rel g_drag_reorder_failed], 0
+    je .done
+    mov eax, [rel g_drag_reorder_failed_view]
+    cmp eax, [rel g_view]
+    jne .done
+    mov ecx, [rel g_centerX]
+    add ecx, [rel g_centerW]
+    sub ecx, 286
+    mov edx, [rel g_tableHeadY]
+    add edx, 2
+    mov r8d, 270
+    mov r9d, 28
+    mov r10d, [rel g_clr_accent_soft]
+    mov r11d, 5
+    call round_fill
+    SET_TEXT g_font_11, g_clr_accent, FLAG_CENTER, 22
+    lea rcx, [rel s_drag_reorder_failed]
+    mov edx, [rel g_centerX]
+    add edx, [rel g_centerW]
+    sub edx, 286
+    mov r8d, [rel g_tableHeadY]
+    add r8d, 4
+    mov r9d, 270
+    call text_line
+.done:
+    add rsp, 0x28
+    ret
+
 mouse_move:
     sub rsp, 0x38
     movsx eax, r15w
@@ -2849,6 +3808,13 @@ mouse_move:
     mov ecx, [rsp+0x24]
     call dpi_unscale_value
     mov [rsp+0x24], eax
+    cmp dword [rel g_drag_reorder_ui], 0
+    je .drag_check_done
+    mov ecx, [rsp+0x20]
+    mov edx, [rsp+0x24]
+    call drag_reorder_ui_mouse_move
+    jmp .done
+.drag_check_done:
     cmp dword [rel g_col_drag], 0
     je .check_volume_drag
     mov ecx, [rsp+0x20]
@@ -2901,16 +3867,13 @@ mouse_move:
     xor edx, edx
     mov r8d, [rel g_row_h]
     div r8d
-    mov r9d, [rel g_visible_rows]
-    test r9d, r9d
-    jle .hover_done
-    cmp eax, r9d
-    jae .hover_done
-    mov edx, [rel g_scroll_top]
-    test edx, edx
-    js .hover_done
-    add eax, edx
-    jc .hover_done
+    mov r9d, eax
+    mov ecx, [rel g_view_count]
+    mov edx, [rel g_visible_rows]
+    mov r8d, [rel g_scroll_top]
+    call view_hit_slot
+    cmp eax, -1
+    je .hover_done
     mov ecx, eax
     call view_index_to_track
     test eax, eax
@@ -2981,6 +3944,7 @@ left_click:
     mov ecx, [rsp+0x24]
     call dpi_unscale_value
     mov [rsp+0x24], eax
+    call drag_reorder_clear_failure
     mov dword [rel g_search_active], 0
     mov ecx, [rsp+0x20]
     mov edx, [rsp+0x24]
@@ -3032,10 +3996,7 @@ left_click:
     call show_search_history_menu
     jmp .done
 .search_focus:
-    mov dword [rel g_search_active], 1
-    mov rcx, [rel g_hwnd]
-    call [__imp_SetFocus]
-    call invalidate_window
+    call keyboard_focus_search
     jmp .done
 .not_search_hit:
     mov eax, [rsp+0x20]
@@ -3536,16 +4497,14 @@ left_click:
     xor edx, edx
     mov r8d, [rel g_row_h]
     div r8d
-    mov r9d, [rel g_visible_rows]
-    test r9d, r9d
-    jle .done
-    cmp eax, r9d
-    jae .done
-    mov edx, [rel g_scroll_top]
-    test edx, edx
-    js .done
-    add eax, edx
-    jc .done
+    mov r9d, eax
+    mov ecx, [rel g_view_count]
+    mov edx, [rel g_visible_rows]
+    mov r8d, [rel g_scroll_top]
+    call view_hit_slot
+    cmp eax, -1
+    je .done
+    mov [rsp+0x2C], eax
     mov ecx, eax
     call view_index_to_track
     test eax, eax
@@ -3577,7 +4536,17 @@ left_click:
 .row_select:
     mov eax, [rsp+0x28]
     cmp dword [rel g_multi_select], 0
-    je .row_play_track
+    jne .row_select_toggle
+    mov ecx, [rel g_view]
+    mov edx, [rsp+0x2C]
+    mov r8d, [rsp+0x20]
+    mov r9d, [rsp+0x24]
+    call drag_reorder_ui_begin
+    test eax, eax
+    jnz .done
+    mov eax, [rsp+0x28]
+    jmp .row_play_track
+.row_select_toggle:
     lea r8, [rel g_checked_tracks]
     xor byte [r8+rax], 1
     mov ecx, eax
@@ -3847,16 +4816,13 @@ left_dblclick:
     xor edx, edx
     mov r8d, [rel g_row_h]
     div r8d
-    mov r9d, [rel g_visible_rows]
-    test r9d, r9d
-    jle .done
-    cmp eax, r9d
-    jae .done
-    mov edx, [rel g_scroll_top]
-    test edx, edx
-    js .done
-    add eax, edx
-    jc .done
+    mov r9d, eax
+    mov ecx, [rel g_view_count]
+    mov edx, [rel g_visible_rows]
+    mov r8d, [rel g_scroll_top]
+    call view_hit_slot
+    cmp eax, -1
+    je .done
     mov ecx, eax
     call view_index_to_track
     test eax, eax
@@ -3901,7 +4867,6 @@ toggle_play_sim:
     mov dword [rel g_pos_tenths], 0
 .start:
     mov dword [rel g_playing], 1
-    call history_record_current
     call bass_apply_playing
     add rsp, 0x28
     ret
@@ -3945,10 +4910,15 @@ timer_smtc_pending:
 
 timer_desired_interval:
     sub rsp, 0x28
+    mov dword [rsp+0x20], 0
     cmp dword [rel g_timer_shutdown], 0
     jne .off
     cmp qword [rel g_hwnd], 0
     je .off
+    call [__imp_GetTickCount64]
+    mov rdx, rax
+    call sleep_timer_interval_at_now
+    mov [rsp+0x20], eax
     cmp dword [rel g_fade_active], 0
     jne .fast
     cmp dword [rel g_playing], 0
@@ -3974,18 +4944,26 @@ timer_desired_interval:
 %endif
 .off:
     xor eax, eax
-    add rsp, 0x28
-    ret
+    jmp .bounded
 .fast:
     mov eax, 20
-    add rsp, 0x28
-    ret
+    jmp .bounded
 .work:
     mov eax, 200
-    add rsp, 0x28
-    ret
+    jmp .bounded
 .low:
     mov eax, 1000
+.bounded:
+    mov edx, [rsp+0x20]
+    test edx, edx
+    jz .done
+    test eax, eax
+    jz .use_sleep
+    cmp edx, eax
+    jae .done
+.use_sleep:
+    mov eax, edx
+.done:
     add rsp, 0x28
     ret
 
@@ -4043,6 +5021,7 @@ timer_sync:
 
 timer_shutdown:
     sub rsp, 0x28
+    call sleep_timer_cancel
     mov dword [rel g_timer_shutdown], 1
     cmp dword [rel g_timer_interval], 0
     je .clear
@@ -4057,8 +5036,49 @@ timer_shutdown:
     add rsp, 0x28
     ret
 
+; UI commands arm against the same unsigned monotonic clock used by WM_TIMER.
+; Successful state changes immediately ask the existing owner to reschedule.
+sleep_timer_set_seconds:
+    sub rsp, 0x38
+    mov [rsp+0x20], ecx
+    call [__imp_GetTickCount64]
+    mov rdx, rax
+    mov ecx, [rsp+0x20]
+    call sleep_timer_arm_seconds
+    test eax, eax
+    jz .done
+    call timer_sync
+    mov eax, 1
+.done:
+    add rsp, 0x38
+    ret
+
+sleep_timer_cancel_runtime:
+    sub rsp, 0x28
+    call sleep_timer_cancel
+    call timer_sync
+    add rsp, 0x28
+    ret
+
+sleep_timer_arm_track_end:
+    sub rsp, 0x28
+    mov ecx, 1
+    call sleep_timer_set_end_of_track
+    call timer_sync
+    add rsp, 0x28
+    ret
+
 on_timer_tick:
     sub rsp, 0x28
+    ; WM_TIMER can be delayed or coalesced, so the sleep deadline is evaluated
+    ; against the wall clock on every notification rather than accumulated.
+    call [__imp_GetTickCount64]
+    mov rdx, rax
+    call sleep_timer_tick
+    cmp eax, SLEEP_TIMER_ACTION_STOP_NOW
+    jne .sleep_done
+    call media_stop
+.sleep_done:
     mov eax, [rel g_timer_interval]
     test eax, eax
     jz .sync
@@ -4078,6 +5098,7 @@ on_timer_tick:
 
 on_timer:
     sub rsp, 0x28
+    call history_stats_integration_tick
     cmp dword [rel g_queue_dirty], 0
     je .queue_save_done
     inc dword [rel g_queue_dirty_ticks]
@@ -4159,6 +5180,12 @@ on_timer:
     imul edx, edx, 10
     cmp eax, edx
     jl .setpos
+    call [__imp_GetTickCount64]
+    mov rdx, rax
+    call sleep_timer_on_track_end
+    test eax, eax
+    jnz .sleep_timer_stop
+    call history_stats_integration_finish
     cmp dword [rel g_repeat_mode], 1
     je .repeat_one
     cmp dword [rel g_repeat_mode], 0
@@ -4171,17 +5198,17 @@ on_timer:
 .repeat_one:
     mov dword [rel g_pos_tenths], 0
     mov dword [rel g_playing], 1
-    call current_track
-    mov rax, [rax+64]
-    test rax, rax
-    jz .repeat_one_done
-    call bass_start_current
-.repeat_one_done:
+    call bass_start_current_automatic
     call invalidate_window
     jmp .done
 .repeat_all:
     mov dword [rel g_playing], 1
+    mov dword [rel g_bass_start_auto_request], 1
     call next_track
+    mov dword [rel g_bass_start_auto_request], 0
+    jmp .done
+.sleep_timer_stop:
+    call media_stop
     jmp .done
 .setpos:
     mov [rel g_pos_tenths], eax
@@ -4865,6 +5892,8 @@ paint_root:
 .draw_all:
     call draw_ui
 .after_draw:
+    ; 同步导入的临时进度覆盖在播放器艺术家/状态行之上；撤掉后由原绘制恢复。
+    call import_progress_ui_draw
     mov rcx, [rel g_mem_dc]
     xor edx, edx
     call [__imp_SelectClipRgn]
@@ -5481,13 +6510,10 @@ draw_center:
     jmp .rows_done
 .has_rows:
     ; 行循环（逐行调用共享行绘制函数）
-    mov eax, [rel g_view_count]
-    sub eax, [rel g_scroll_top]
-    mov ecx, [rel g_visible_rows]
-    cmp eax, ecx
-    jle .row_limit_ok
-    mov eax, ecx
-.row_limit_ok:
+    mov ecx, [rel g_view_count]
+    mov edx, [rel g_visible_rows]
+    mov r8d, [rel g_scroll_top]
+    call view_window_count
     mov [rsp+0x70], eax
     mov dword [rsp+0x60], 0
 .row_loop:
@@ -5499,6 +6525,7 @@ draw_center:
     inc dword [rsp+0x60]
     jmp .row_loop
 .rows_done:
+    call drag_reorder_draw_overlay
     add rsp, 0x88
     ret
 
@@ -5506,24 +6533,23 @@ draw_center:
 draw_list_row:
     sub rsp, 0x88
     mov [rsp+0x5C], ecx
-    test ecx, ecx
-    js .done
-    mov eax, [rel g_visible_rows]
-    test eax, eax
-    jle .done
-    cmp ecx, eax
-    jae .done
-    mov eax, [rel g_scroll_top]
-    test eax, eax
-    js .done
-    add eax, ecx
-    jc .done
+    mov r9d, ecx
+    mov ecx, [rel g_view_count]
+    mov edx, [rel g_visible_rows]
+    mov r8d, [rel g_scroll_top]
+    call view_hit_slot
+    cmp eax, -1
+    je .done
     mov [rsp+0x20], eax
     mov ecx, eax
     call view_index_to_track
     test eax, eax
     js .done
     mov [rsp+0x24], eax
+    mov ecx, eax
+    call file_state_get
+    mov [rsp+0x84], eax
+    mov eax, [rsp+0x24]
     imul eax, TRACK_SIZE
     lea rdx, [rel g_tracks]
     add rax, rdx
@@ -5677,10 +6703,18 @@ draw_list_row:
     mov r10d, 5
     call round_fill
     ; 歌曲名
+    mov eax, [rsp+0x84]
+    cmp eax, FILE_STATE_MISSING
+    je .title_unavailable
+    cmp eax, FILE_STATE_UNAVAILABLE
+    je .title_unavailable
     mov eax, [rsp+0x24]
     cmp eax, [rel g_current]
     je .title_accent
     SET_TEXT g_font_13, g_clr_text, FLAG_LEFT, 26
+    jmp .title_draw
+.title_unavailable:
+    SET_TEXT g_font_13, g_clr_text3, FLAG_LEFT, 26
     jmp .title_draw
 .title_accent:
     SET_TEXT g_font_med_13, g_clr_accent, FLAG_LEFT, 26
@@ -5696,6 +6730,11 @@ draw_list_row:
     call text_line
     ; 艺术家
     SET_TEXT g_font_12, g_clr_text2, FLAG_LEFT, 22
+    mov ecx, [rsp+0x84]
+    mov edx, [rel g_clr_text2]
+    mov r8d, [rel g_clr_text3]
+    call file_state_row_text_color
+    mov [rel g_txt_color], eax
     mov rax, [rsp+0x30]
     mov rcx, [rax+8]
     mov edx, [rsp+0x44]
@@ -5706,6 +6745,11 @@ draw_list_row:
     call text_line
     ; 专辑
     SET_TEXT g_font_12, g_clr_text2, FLAG_LEFT, 22
+    mov ecx, [rsp+0x84]
+    mov edx, [rel g_clr_text2]
+    mov r8d, [rel g_clr_text3]
+    call file_state_row_text_color
+    mov [rel g_txt_color], eax
     mov rax, [rsp+0x30]
     mov rcx, [rax+16]
     mov edx, [rsp+0x48]
@@ -5721,6 +6765,11 @@ draw_list_row:
     lea rdx, [rel g_time_buf]
     call format_time
     SET_TEXT g_font_12, g_clr_text2, FLAG_LEFT, 22
+    mov ecx, [rsp+0x84]
+    mov edx, [rel g_clr_text2]
+    mov r8d, [rel g_clr_text3]
+    call file_state_row_text_color
+    mov [rel g_txt_color], eax
     lea rcx, [rel g_time_buf]
     mov edx, [rsp+0x4C]
     mov r8d, [rsp+0x28]
@@ -5730,8 +6779,20 @@ draw_list_row:
     call text_line
     ; 格式
     SET_TEXT g_font_11, g_clr_text3, FLAG_LEFT, 22
+    mov eax, [rsp+0x84]
+    cmp eax, FILE_STATE_MISSING
+    je .format_missing
+    cmp eax, FILE_STATE_UNAVAILABLE
+    je .format_unavailable
     mov rax, [rsp+0x30]
     mov rcx, [rax+24]
+    jmp .format_draw
+.format_missing:
+    lea rcx, [rel s_file_state_missing]
+    jmp .format_draw
+.format_unavailable:
+    lea rcx, [rel s_file_state_unavailable]
+.format_draw:
     mov edx, [rsp+0x50]
     mov r8d, [rsp+0x28]
     add r8d, 8
@@ -6350,7 +7411,27 @@ draw_player_bar:
     add r8d, 10
     mov r9d, 155
     call text_line
+    ; FEAT-07 feedback is an in-app, non-modal status line.  A summary exists
+    ; only after a real failure; the next normal attempt begins a new cycle and
+    ; restores the artist row automatically.
+    cmp dword [rel g_feat07_cycle_failures], 0
+    je .pb_artist
+    cmp dword [rel g_feat07_summary_status], F07_STATUS_SUCCESS
+    je .pb_feat07_status
+    cmp dword [rel g_feat07_summary_status], F07_STATUS_STOPPED
+    jne .pb_artist
+.pb_feat07_status:
+    call feat07_skip_status_text
+    mov rcx, rax
+    SET_TEXT g_font_11, g_clr_text2, FLAG_LEFT, 18
+    mov edx, 68
+    mov r8d, [rsp+0x2C]
+    add r8d, 30
+    mov r9d, 155
+    call text_line
+    jmp .pb_status_done
     ; 艺术家
+.pb_artist:
     SET_TEXT g_font_11, g_clr_text2, FLAG_LEFT, 18
     mov rax, [rsp+0x20]
     mov rcx, [rax+8]
@@ -6359,6 +7440,7 @@ draw_player_bar:
     add r8d, 30
     mov r9d, 155
     call text_line
+.pb_status_done:
     ; 收藏按钮
     mov rax, [rsp+0x20]
     movzx eax, byte [rax+60]
@@ -6908,6 +7990,10 @@ font_slots:
     dq g_font_icon_14, g_font_icon_16, g_font_icon_18, g_font_icon_20
     dq 0
 
+%include "file_state.inc"
+%include "feat07_skip.inc"
+%include "import_task.inc"
+%include "import_progress_ui.inc"
 %include "extras.inc"
 %include "track_identity.inc"
 %include "track_identity_runtime.inc"
@@ -6921,12 +8007,20 @@ font_slots:
 %include "effects.inc"
 %include "library.inc"
 %include "playlists.inc"
+%include "m3u_core.inc"
+%include "m3u_feat09.inc"
+%include "hotkey_config.inc"
+%include "hotkey_runtime.inc"
 %include "features.inc"
+%include "feat07_integration.inc"
+%include "batch_undo.inc"
 %include "batch.inc"
 %include "settings.inc"
 %include "historyfile.inc"
 %include "debug.inc"
+%include "drag_reorder.inc"
 %include "folder.inc"
+%include "search_norm.inc"
 %include "search.inc"
 %include "tags.inc"
 %include "metadata.inc"
@@ -6935,5 +8029,16 @@ font_slots:
 %include "desktollyrics.inc"
 %endif
 %include "cover.inc"
+%include "relink.inc"
 %include "dialogs.inc"
 %include "tray.inc"
+%include "sleep_timer_integration.inc"
+%include "sleep_timer.inc"
+%define HISTORY_STATS_STORE_EMBEDDED
+%include "history_stats.inc"
+%include "history_stats_store.inc"
+%undef HISTORY_STATS_STORE_EMBEDDED
+%include "history_stats_integration.inc"
+%include "virtual_view.inc"
+%define VV_PRODUCTION_LINKED
+%include "virtual_view_prod.inc"

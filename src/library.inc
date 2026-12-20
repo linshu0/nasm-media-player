@@ -1,9 +1,16 @@
 ; ============================================================
 ; 媒体库持久化、批量导入
 ; ============================================================
+global identity_capacity_feedback_record_batch, identity_capacity_feedback_clear_batch
+global identity_capacity_feedback_batch_kind
+global g_import_identity_capacity_full_count, g_import_identity_capacity_exhausted_count
+
 section .bss
 LIBRARY_BUF_BYTES equ 16 + MAX_TRACKS*(1040+4)
 g_import_silent resd 1
+g_library_load_preserve resd 1
+g_import_identity_capacity_full_count      resd 1
+g_import_identity_capacity_exhausted_count resd 1
 g_library_path  resb MEDIA_PATH_CAPACITY_CHARS*2
 g_library_buf   resb LIBRARY_BUF_BYTES
 g_batch_path    resb MEDIA_PATH_CAPACITY_CHARS*2
@@ -100,6 +107,7 @@ save_library:
 
 load_library:
     sub rsp, 0x68
+    mov dword [rel g_library_load_preserve], 0
     call build_library_path
     test eax, eax
     jz .done
@@ -134,6 +142,7 @@ load_library:
     lea rdx, [rel g_library_buf]
     mov word [rdx+rax], 0
     mov dword [rel g_import_silent], 1
+    mov dword [rel g_library_load_preserve], 1
     lea r9, [rel g_library_buf]
     cmp word [r9], 0xFEFF
     jne .start
@@ -183,9 +192,12 @@ load_library:
     mov rcx, [rsp+0x50]
     call import_audio_path
 .no_leftover:
+    mov dword [rel g_library_load_preserve], 0
     mov dword [rel g_import_silent], 0
     ; 旧 library.dat 逐条载入也作为一个批次，仅在解析结束后尝试写一次身份册。
     call identity_runtime_flush
+    ; 启动载入不向用户弹窗；清掉载入期间可能累计的容量计数。
+    call identity_capacity_feedback_clear_batch
     call save_library
     call queue_sync
     call rebuild_view
@@ -193,7 +205,9 @@ load_library:
     call invalidate_window
     jmp .done
 .load_fail:
+    mov dword [rel g_library_load_preserve], 0
     mov dword [rel g_import_silent], 0
+    call identity_capacity_feedback_clear_batch
 .done:
     add rsp, 0x68
     ret
@@ -254,8 +268,14 @@ process_import_selection:
     test eax, eax
     jz .done
 .slash_ok:
+    call import_task_reset
+    call import_progress_ui_begin
     mov dword [rel g_import_silent], 1
 .batch_loop:
+    call import_progress_ui_poll_cancel
+    call import_task_should_cancel
+    test eax, eax
+    jnz .batch_done
     mov r9, [rsp+0x28]
     cmp word [r9], 0
     je .batch_done
@@ -270,7 +290,7 @@ process_import_selection:
     test eax, eax
     jz .batch_path_failed
     lea rcx, [rel g_batch_full_path]
-    call import_audio_path
+    call import_batch_audio_path
     mov r9, [rsp+0x28]
     jmp .advance_name
 .batch_path_failed:
@@ -292,11 +312,74 @@ process_import_selection:
     add rsp, 0x68
     ret
 
+; ecx=identity_runtime_assign 返回码；仅供静默导入累计，不发起界面调用。
+identity_capacity_feedback_record_batch:
+    sub rsp, 0x28
+    call identity_capacity_feedback_classify
+    cmp eax, IDENTITY_CAPACITY_FEEDBACK_FULL
+    je .full
+    cmp eax, IDENTITY_CAPACITY_FEEDBACK_EXHAUSTED
+    je .exhausted
+    jmp .done
+.full:
+    inc dword [rel g_import_identity_capacity_full_count]
+    jmp .done
+.exhausted:
+    inc dword [rel g_import_identity_capacity_exhausted_count]
+.done:
+    add rsp, 0x28
+    ret
+
+identity_capacity_feedback_clear_batch:
+    mov dword [rel g_import_identity_capacity_full_count], 0
+    mov dword [rel g_import_identity_capacity_exhausted_count], 0
+    ret
+
+; 返回 0=无、1=仅 FULL、2=仅 EXHAUSTED、3=两者均出现。
+identity_capacity_feedback_batch_kind:
+    xor eax, eax
+    cmp dword [rel g_import_identity_capacity_full_count], 0
+    je .without_full
+    mov eax, IDENTITY_CAPACITY_FEEDBACK_FULL
+    cmp dword [rel g_import_identity_capacity_exhausted_count], 0
+    je .done
+    mov eax, IDENTITY_CAPACITY_FEEDBACK_BOTH
+    ret
+.without_full:
+    cmp dword [rel g_import_identity_capacity_exhausted_count], 0
+    je .done
+    mov eax, IDENTITY_CAPACITY_FEEDBACK_EXHAUSTED
+.done:
+    ret
+
+; 批尾只显示一次汇总警告；无论本次是否需提示，都清掉本批计数。
+identity_capacity_feedback_show_batch:
+    sub rsp, 0x38
+    call identity_capacity_feedback_batch_kind
+    test eax, eax
+    jz .clear
+    mov ecx, eax
+    call identity_capacity_feedback_message
+    test rax, rax
+    jz .clear
+    mov [rsp+0x20], rax
+    xor ecx, ecx
+    mov rdx, [rsp+0x20]
+    lea r8, [rel s_app_name]
+    mov r9d, 0x30                    ; MB_OK | MB_ICONWARNING
+    call [__imp_MessageBoxW]
+.clear:
+    call identity_capacity_feedback_clear_batch
+    add rsp, 0x38
+    ret
+
 ; ecx=导入开始前的曲目数；完成批量导入并切到第一首新曲目
 finish_batch_import:
     sub rsp, 0x38
     mov [rsp+0x20], ecx
     mov dword [rel g_import_silent], 0
+    ; 批循环已到干净边界；先撤掉临时进度，让后续保存/提示期间保持原状态行。
+    call import_progress_ui_end
     ; 所有静默导入共用批尾；只在实际有身份变化时执行一次原子写。
     call identity_runtime_flush
     mov eax, [rel g_track_count]
@@ -328,13 +411,18 @@ finish_batch_import:
     call notify_save_failure
 .library_saved:
     call invalidate_window
-    jmp .done
+    jmp .capacity_feedback
 .failed:
     xor ecx, ecx
     lea rdx, [rel s_import_no_new]
     lea r8, [rel s_app_name]
     xor r9d, r9d
     call [__imp_MessageBoxW]
+.capacity_feedback:
+    ; 已先清 g_import_silent 并执行 flush。无新增曲目时先显示既有 .failed
+    ; 提示，再以独立对话框显示容量汇总，确保后者不会被前者吞掉。
+    call import_task_finish
+    call identity_capacity_feedback_show_batch
 .done:
     add rsp, 0x38
     ret
@@ -402,8 +490,15 @@ find_track_by_path:
     mov rcx, [rdx+64]
     test rcx, rcx
     jz .next
+    mov [rsp+0x30], rcx
     mov rdx, [rsp+0x28]
     call paths_equal_w
+    test eax, eax
+    jnz .found
+    ; 文本命中保留原语义；文本不同时再以实际文件 ID 证明别名。
+    mov rcx, [rsp+0x30]
+    mov rdx, [rsp+0x28]
+    call identity_same_file_w
     test eax, eax
     jnz .found
 .next:

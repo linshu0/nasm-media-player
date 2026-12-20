@@ -43,6 +43,7 @@ g_set_theme_rect resb 16
 g_set_repeat_rect resb 16
 g_set_seek_rect resb 16
 g_set_hotkeys_rect resb 16
+g_set_hotkeys_rebind_rect resb 16
 g_set_remember_rect resb 16
 g_set_resume_rect resb 16
 g_set_clear_library_rect resb 16
@@ -1897,9 +1898,31 @@ draw_settings_page:
     add rcx, 20
     mov edx, [rsp+0x8C]
     lea r8, [rel s_set_hotkeys]
-    lea r9, [rel s_set_hotkeys_desc]
+    call media_hotkeys_status_text
+    mov r9, rax
     mov r10d, [rsp+0x94]
+    sub r10d, 132
     call draw_set_row_label
+    mov eax, [rsp+0x90]
+    sub eax, 124
+    mov [rsp+0x9C], eax
+    mov edx, [rsp+0x8C]
+    add edx, 8
+    mov [rsp+0xA0], edx
+    mov rcx, rax
+    mov r8d, 112
+    mov r9d, 30
+    lea r10, [rel s_hk_rebind]
+    xor r11d, r11d
+    call draw_set_button
+    mov eax, [rsp+0x9C]
+    mov [rel g_set_hotkeys_rebind_rect], eax
+    mov edx, [rsp+0xA0]
+    mov [rel g_set_hotkeys_rebind_rect+4], edx
+    add eax, 112
+    mov [rel g_set_hotkeys_rebind_rect+8], eax
+    add edx, 30
+    mov [rel g_set_hotkeys_rebind_rect+12], edx
     mov rcx, [rsp+0x90]
     mov edx, [rsp+0x8C]
     add edx, 12
@@ -2365,6 +2388,18 @@ settings_click:
 .check_hotkeys:
     test dword [rel g_set_search_mask], 8
     jz .check_clear_library
+    mov ecx, [rsp+0x20]
+    mov edx, [rsp+0x24]
+    lea r8, [rel g_set_hotkeys_rebind_rect]
+    call settings_point_in_rect
+    test eax, eax
+    jz .check_hotkeys_toggle
+    call hotkey_capture_begin
+    call invalidate_window
+    mov eax, 1
+    add rsp, 0x38
+    ret
+.check_hotkeys_toggle:
     mov ecx, [rsp+0x20]
     mov edx, [rsp+0x24]
     lea r8, [rel g_set_hotkeys_rect]

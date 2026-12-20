@@ -173,6 +173,39 @@ debug_dump_state:
     setnz r8b
     lea rdx, [rel g_state_buf]
     mov [rdx+440], r8d
+    mov ecx, FILE_STATE_MISSING
+    call file_state_count_state
+    lea rdx, [rel g_state_buf]
+    mov [rdx+444], eax
+    mov ecx, FILE_STATE_UNAVAILABLE
+    call file_state_count_state
+    lea rdx, [rel g_state_buf]
+    mov [rdx+448], eax
+    ; FEAT-06 synchronous import-task snapshot (hidden diagnostic export only).
+    mov eax, [rel g_import_task_scanned]
+    mov [rdx+452], eax
+    mov eax, [rel g_import_task_imported]
+    mov [rdx+456], eax
+    mov eax, [rel g_import_task_skipped]
+    mov [rdx+460], eax
+    mov eax, [rel g_import_task_failed]
+    mov [rdx+464], eax
+    xor eax, eax
+    test dword [rel g_import_task_flags], IMPORT_TASK_FLAG_CANCELED
+    setnz al
+    mov [rdx+468], eax
+    xor eax, eax
+    test dword [rel g_import_task_flags], IMPORT_TASK_FLAG_ACTIVE
+    setnz al
+    mov [rdx+472], eax
+    xor eax, eax
+    test dword [rel g_import_task_flags], IMPORT_TASK_FLAG_IN_FILE
+    setnz al
+    mov [rdx+476], eax
+    xor eax, eax
+    test dword [rel g_import_task_flags], IMPORT_TASK_FLAG_CANCEL_REQUESTED
+    setnz al
+    mov [rdx+480], eax
     mov eax, [rel g_stream_tempo]
     mov [rdx+432], eax
     cvttss2si eax, dword [rel g_stream_base_freq]

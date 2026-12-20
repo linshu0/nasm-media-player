@@ -347,7 +347,7 @@ class Harness:
         shot = "shot evidence/01-empty.png; " if self.screenshots else ""
         # Cancel via the process's own #32770 dialog. Do not use global Esc:
         # it could go to a different concurrently-running sandbox instance.
-        actions = f"wait 2300; state; {shot}click 756 244; wait 1500; list; dialog 2; wait 700; state; close; wait 1500"
+        actions = f"wait 2300; state; {shot}click 756 244; wait 1500; list; dialog 2; wait 700; state; cmd 0x1202; wait 1500"
         res = self.drive(run, actions, "probe", timeout=max(self.timeout, 30))
         log = (run / "evidence/probe.log").read_text(encoding="utf-8", errors="replace")
         states = res["states"]
@@ -372,7 +372,7 @@ class Harness:
         wav = run / "media" / "风息的离别诗.wav"
         write_wav(wav, 2.0)
         write_library(run, [wav])
-        actions = "wait 2500; state; shot evidence/fallback-title.png; close; wait 1500"
+        actions = "wait 2500; state; shot evidence/fallback-title.png; cmd 0x1202; wait 1500"
         res = self.drive(run, actions, "probe")
         checks = [
             {"ok": res["returncode"] == 0 and res["exit"] == 0 and not res["leftover_pids"], "detail": f"probe rc={res['returncode']} app exit={res['exit']} leftover={res['leftover_pids']}"},
@@ -407,7 +407,7 @@ class Harness:
         shot1 = "shot evidence/import-playing.png; " if self.screenshots else ""
         shot2 = "shot evidence/import-paused.png; " if self.screenshots else ""
         actions = (f'wait 2400; state; import "{wav}"; wait 1700; state; {shot1}wait 1800; state; '
-                   f'click 722 860; wait 1400; state; {shot2}close; wait 1500')
+                   f'click 722 860; wait 1400; state; {shot2}cmd 0x1202; wait 1500')
         res = self.drive(run, actions, "probe", timeout=max(self.timeout, 35))
         st = res["states"]
         checks = [
@@ -427,7 +427,7 @@ class Harness:
             paused_pos = None
             checks.append({"ok": False, "detail": f"expected >=4 state samples, got {len(st)}"})
         # Relaunch same sandbox and verify persisted track and position.
-        res2 = self.drive(run, "wait 2400; state; close; wait 1500", "probe-restart", timeout=max(self.timeout, 25))
+        res2 = self.drive(run, "wait 2400; state; cmd 0x1202; wait 1500", "probe-restart", timeout=max(self.timeout, 25))
         st2 = res2["states"]
         checks += [{"ok": res2["returncode"] == 0 and res2["exit"] == 0 and not res2["leftover_pids"], "detail": f"restart probe rc={res2['returncode']} app exit={res2['exit']} leftover={res2['leftover_pids']}"}]
         if st2 and paused_pos is not None:
@@ -450,7 +450,7 @@ class Harness:
         wheels_mid = "; ".join(["wheel 620 420 -120"] * 33)
         wheels_rest = "; ".join(["wheel 620 420 -120"] * 58)
         actions = (f"wait 4500; state; {wheels_mid}; wait 500; state; {shot_mid}{wheels_rest}; wait 500; state; "
-                   f"wheel 620 420 -120; wait 200; wheel 620 420 -120; wait 500; state; {shot_bot}click 620 151; wait 700; state; close; wait 1500")
+                   f"wheel 620 420 -120; wait 200; wheel 620 420 -120; wait 500; state; {shot_bot}click 620 151; wait 700; state; cmd 0x1202; wait 1500")
         res = self.drive(run, actions, "probe", timeout=max(self.timeout, 85))
         st = res["states"]
         checks = [
@@ -483,7 +483,7 @@ class Harness:
             write_wav(p, 2.0)
             paths.append(p)
         write_library(run, paths)
-        first = self.drive(run, "wait 2500; state; close; wait 1500", "probe-healthy")
+        first = self.drive(run, "wait 2500; state; cmd 0x1202; wait 1500", "probe-healthy")
         checks = [
             {"ok": first["returncode"] == 0 and first["exit"] == 0 and not first["leftover_pids"], "detail": f"healthy setup rc={first['returncode']} exit={first['exit']} leftover={first['leftover_pids']}"},
         ]
@@ -499,7 +499,7 @@ class Harness:
         ledger.write_bytes(raw)
         corrupt_hash = sha256_file(ledger)
         shot = "shot evidence/corrupt-identity.png; " if self.screenshots else ""
-        second = self.drive(run, f"wait 3000; list; state; {shot}close; wait 1800", "probe-corrupt", timeout=max(self.timeout, 35))
+        second = self.drive(run, f"wait 3000; list; state; {shot}cmd 0x1202; wait 1800", "probe-corrupt", timeout=max(self.timeout, 35))
         log = (run / "evidence/probe-corrupt.log").read_text(encoding="utf-8", errors="replace")
         st = second["states"]
         checks += [

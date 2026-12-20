@@ -1,6 +1,7 @@
 ; ============================================================
 ; 标题栏搜索
 ; ============================================================
+global g_search_len, g_search_text
 SEARCH_HISTORY_MAGIC      equ 0x48435253
 SEARCH_HISTORY_VERSION    equ 1
 SEARCH_HISTORY_MAX        equ 8
@@ -17,6 +18,11 @@ g_ime_comp      resb 512
 g_search_display resb 1024
 g_search_history_path resb MEDIA_PATH_CAPACITY_CHARS*2
 g_search_history_buf resb 1040
+; FEAT-12：只保存匹配用的规范化副本，不改变上面的原始查询缓冲。
+g_search_match_query resw SEARCH_TERM_CAPACITY_CHARS
+g_search_match_query_len resd 1
+g_search_match_ready resd 1
+g_search_match_field resw SEARCH_NORM_CAP_UNITS
 
 section .text
 
@@ -304,7 +310,128 @@ wcs_contains_ci:
     pop rbx
     ret
 
-; rcx=track pointer；搜索标题/艺术家/专辑
+; rcx=已规范化 haystack；edx=码元数
+; r8=已规范化 needle；r9d=码元数。只读比较，返回 1/0。
+; 起点只落在完整代理对的边界；调用者保证两份输入已经由 core 验证。
+search_match_contains_ready:
+    test rcx, rcx
+    jz .no
+    test r8, r8
+    jz .no
+    test edx, edx
+    js .no
+    test r9d, r9d
+    js .no
+    test r9d, r9d
+    jz .yes
+    cmp edx, r9d
+    jb .no
+    sub edx, r9d                 ; 最后一个允许的起点
+    xor r10d, r10d
+.start_loop:
+    cmp r10d, edx
+    ja .no
+    movzx eax, word [rcx+r10*2]
+    cmp eax, 0xDC00
+    jb .compare_start
+    cmp eax, 0xDFFF
+    jbe .next_start
+.compare_start:
+    xor r11d, r11d
+.compare_loop:
+    mov eax, r10d
+    add eax, r11d
+    movzx eax, word [rcx+rax*2]
+    cmp ax, word [r8+r11*2]
+    jne .next_start
+    inc r11d
+    cmp r11d, r9d
+    jb .compare_loop
+.yes:
+    mov eax, 1
+    ret
+.next_start:
+    inc r10d
+    jmp .start_loop
+.no:
+    xor eax, eax
+    ret
+
+; 每次过滤调用一次。rcx=原始 UTF-16 查询，edx=g_search_len。
+; 大于原始缓冲容量的长度直接拒绝，且在读取源缓冲前完成检查。
+search_match_prepare_query:
+    sub rsp, 0x48
+    mov dword [rel g_search_match_ready], 0
+    mov dword [rel g_search_match_query_len], 0
+    test edx, edx
+    jle .no
+    cmp edx, SEARCH_TERM_CAPACITY_CHARS
+    jae .no
+    test rcx, rcx
+    jz .no
+    lea r8, [rel g_search_match_query]
+    mov r9d, SEARCH_TERM_CAPACITY_CHARS
+    lea rax, [rsp+0x28]
+    mov qword [rsp+0x20], rax
+    call normalize_to_buffer
+    cmp eax, SEARCH_NORM_OK
+    jne .no
+    mov eax, [rsp+0x28]
+    test eax, eax
+    jz .no
+    mov [rel g_search_match_query_len], eax
+    mov dword [rel g_search_match_ready], 1
+    mov eax, 1
+    add rsp, 0x48
+    ret
+.no:
+    xor eax, eax
+    add rsp, 0x48
+    ret
+
+; rcx=只读、NUL 结尾字段。规范化到共享字段副本后与已准备查询比较。
+; 无 NUL、超过 1023 码元、嵌入 NUL 或孤立代理均保守返回无匹配。
+search_match_field:
+    sub rsp, 0x48
+    cmp dword [rel g_search_match_ready], 0
+    je .no
+    test rcx, rcx
+    jz .no
+    mov [rsp+0x30], rcx
+    xor eax, eax
+.length_loop:
+    movzx edx, word [rcx+rax*2]
+    test edx, edx
+    jz .length_ready
+    inc eax
+    cmp eax, SEARCH_NORM_CAP_UNITS
+    jb .length_loop
+    jmp .no
+.length_ready:
+    mov [rsp+0x28], eax
+    mov rcx, [rsp+0x30]
+    mov edx, eax
+    lea r8, [rel g_search_match_field]
+    mov r9d, SEARCH_NORM_CAP_UNITS
+    lea rax, [rsp+0x28]
+    mov qword [rsp+0x20], rax
+    call normalize_to_buffer
+    cmp eax, SEARCH_NORM_OK
+    jne .no
+    mov edx, [rsp+0x28]
+    lea rcx, [rel g_search_match_field]
+    lea r8, [rel g_search_match_query]
+    mov r9d, [rel g_search_match_query_len]
+    call search_match_contains_ready
+    add rsp, 0x48
+    ret
+.no:
+    xor eax, eax
+    add rsp, 0x48
+    ret
+
+; rcx=track pointer；搜索标题/艺术家/专辑/路径。
+; 路径包含文件名；规范化副本只用于匹配，不改曲目、身份或持久化字段。
 track_matches_search:
     sub rsp, 0x38
     mov [rsp+0x20], rcx
@@ -312,8 +439,7 @@ track_matches_search:
     mov rcx, [rax]
     test rcx, rcx
     jz .artist
-    lea rdx, [rel g_search_text]
-    call wcs_contains_ci
+    call search_match_field
     test eax, eax
     jnz .yes
 .artist:
@@ -321,17 +447,23 @@ track_matches_search:
     mov rcx, [rax+8]
     test rcx, rcx
     jz .album
-    lea rdx, [rel g_search_text]
-    call wcs_contains_ci
+    call search_match_field
     test eax, eax
     jnz .yes
 .album:
     mov rax, [rsp+0x20]
     mov rcx, [rax+16]
     test rcx, rcx
+    jz .path
+    call search_match_field
+    test eax, eax
+    jnz .yes
+.path:
+    mov rax, [rsp+0x20]
+    mov rcx, [rax+64]
+    test rcx, rcx
     jz .no
-    lea rdx, [rel g_search_text]
-    call wcs_contains_ci
+    call search_match_field
     test eax, eax
     jnz .yes
 .no:
@@ -347,6 +479,11 @@ filter_view_by_search:
     sub rsp, 0x48
     cmp dword [rel g_search_len], 0
     je .done
+    lea rcx, [rel g_search_text]
+    mov edx, [rel g_search_len]
+    call search_match_prepare_query
+    test eax, eax
+    jz .no_matches
     mov dword [rsp+0x20], 0
     mov dword [rsp+0x24], 0
     mov eax, [rel g_view_count]
@@ -377,6 +514,9 @@ filter_view_by_search:
 .finish:
     mov eax, [rsp+0x24]
     mov [rel g_view_count], eax
+    jmp .done
+.no_matches:
+    mov dword [rel g_view_count], 0
 .done:
     add rsp, 0x48
     ret
