@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $imp = Join-Path $root 'build\imports'
 New-Item -ItemType Directory -Force -Path $imp | Out-Null

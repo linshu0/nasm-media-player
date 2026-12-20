@@ -1,4 +1,4 @@
-; F-11 阶段8：歌词稳定归属侧存 v1。
+; 稳定ID侧存 阶段8：歌词稳定归属侧存 v1。
 ; 旧 lyrics.dat v3 的 16 字节头与 256×4096 字节记录不变。
 
 %ifndef LYRICS_IDENTITY_CONSTANTS_INC

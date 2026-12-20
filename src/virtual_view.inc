@@ -1,7 +1,7 @@
 bits 64
 default rel
 
-; FEAT-05 virtual-view arithmetic model.
+; 虚拟视图 virtual-view arithmetic model.
 ;
 ; This module is deliberately independent from the production list buffers.
 ; All inputs are uint32 dwords and every calculation is widened to 64 bits,

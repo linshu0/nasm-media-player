@@ -1,4 +1,4 @@
-; F-11 阶段5：上次播放曲目稳定 ID 侧存 v1 布局与状态码。
+; 稳定ID侧存 阶段5：上次播放曲目稳定 ID 侧存 v1 布局与状态码。
 ; 旧 settings.dat 保持 v9 / 668 字节；本文件只定义独立侧存。
 
 %ifndef SETTINGS_IDENTITY_CONSTANTS_INC

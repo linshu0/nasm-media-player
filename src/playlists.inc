@@ -101,7 +101,7 @@ playlists_save:
     add rsp, 0x28
     ret
 
-; FEAT-15 事务调用入口：与 playlists_save 一样更新主文件和配对身份册，
+; 拖动排序 事务调用入口：与 playlists_save 一样更新主文件和配对身份册，
 ; 但保存失败不弹窗，返回 eax=0 供调用者恢复内存顺序并在应用内提示。
 playlists_save_no_notify:
     sub rsp, 0x28
@@ -255,7 +255,7 @@ playlists_load:
     mov dword [rsp+0x38], 1
     mov dword [rsp+0x3C], PLAYLIST_REC_SIZE_V1
 .ver_ok:
-    ; 修复 F-22：校验实际字节数覆盖 12 + count×record_size，拒绝截断文件
+    ; 修复 帧长度校验：校验实际字节数覆盖 12 + count×record_size，拒绝截断文件
     lea rdx, [rel g_playlists_buf]
     mov eax, [rdx+8]
     cmp eax, MAX_USER_PLAYLISTS
@@ -760,7 +760,7 @@ playlist_delete:
 
 ; ecx=歌单索引, edx=曲目索引
 ; 仅修改内存的歌单移除（不写盘、不重建视图）；eax=1 已移除，0 未找到
-; 修复 R4/F-09：供批量移除循环复用
+; 修复 批量保存：供批量移除循环复用
 playlist_remove_track_raw:
     sub rsp, 0x38
     mov [rsp+0x20], ecx

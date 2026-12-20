@@ -1,4 +1,4 @@
-; FEAT-14 playback-session and fixed-frame persistence adapter.
+; 播放统计 playback-session and fixed-frame persistence adapter.
 ; The pure statistics model remains in history_stats.inc. This module owns only
 ; session timing, UTC timestamps, the 8232-byte v1 file and failure state.
 

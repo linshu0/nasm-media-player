@@ -1,5 +1,5 @@
 ; ============================================================
-; FEAT-03 v1：丢失曲目的显式 Relink 最小切片
+; 相关功能 v1：丢失曲目的显式 Relink 最小切片
 ;
 ; 输入槽必须处于 MISSING/UNAVAILABLE，新文件必须是 BASS 可打开的普通文件。
 ; 原稳定 ID、slot 映射、generation/next_id/count 与 v1 格式保持不变；

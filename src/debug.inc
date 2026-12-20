@@ -181,7 +181,7 @@ debug_dump_state:
     call file_state_count_state
     lea rdx, [rel g_state_buf]
     mov [rdx+448], eax
-    ; FEAT-06 synchronous import-task snapshot (hidden diagnostic export only).
+    ; 导入进度 synchronous import-task snapshot (hidden diagnostic export only).
     mov eax, [rel g_import_task_scanned]
     mov [rdx+452], eax
     mov eax, [rel g_import_task_imported]

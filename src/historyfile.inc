@@ -165,7 +165,7 @@ history_load_file:
     jbe .count_ok
     mov ecx, 64
 .count_ok:
-    ; 修复 F-22：校验实际字节数覆盖 12 + count×4，拒绝截断文件
+    ; 修复 帧长度校验：校验实际字节数覆盖 12 + count×4，拒绝截断文件
     mov eax, ecx
     shl eax, 2
     add eax, 12

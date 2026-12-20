@@ -1,5 +1,5 @@
 ; ============================================================================
-; FEAT-12 readonly search normalization core (embedded by production search)
+; 搜索增强 readonly search normalization core (embedded by production search)
 ;
 ; This is deliberately a narrow UTF-16 search rule, not a general Unicode
 ; normalizer.  It performs no general NFC/NFKC normalization and no general

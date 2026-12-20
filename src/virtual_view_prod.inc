@@ -1,7 +1,7 @@
 bits 64
 default rel
 
-; FEAT-05 production adapter for the pure virtual-view arithmetic model.
+; 虚拟视图 production adapter for the pure virtual-view arithmetic model.
 ;
 ; Production list state remains bounded by the existing buffers and
 ; MAX_TRACKS.  These helpers only translate that state into the model's

@@ -1,8 +1,4 @@
-﻿param(
-    [switch]$GenerateData
-)
-
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $imports = Join-Path $root 'build\imports'
 
@@ -46,19 +42,6 @@ $env:LLVM_BIN = $llvm
 if (-not (Test-Path -LiteralPath (Join-Path $imports 'kernel32.lib'))) {
     & (Join-Path $root 'tools\gen_imports.ps1')
     if ($LASTEXITCODE -ne 0) { throw '导入库生成失败' }
-}
-
-if ($GenerateData) {
-    $python = $env:PYTHON
-    if (-not $python) {
-        $cmd = Get-Command 'python.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($cmd) { $python = $cmd.Source }
-    }
-    if (-not $python) {
-        throw '需要 Python 3 运行 tools\gen_data.py；请设置 PYTHON 或把 python 加入 PATH。'
-    }
-    & $python (Join-Path $root 'tools\gen_data.py')
-    if ($LASTEXITCODE -ne 0) { throw '生成 src\data.inc 失败' }
 }
 
 New-Item -ItemType Directory -Force -Path (Join-Path $root 'build'), (Join-Path $root 'dist') | Out-Null

@@ -1,7 +1,7 @@
 bits 64
 default rel
 
-; FEAT-09 pure in-memory M3U/M3U8 core.  There are no imports, I/O calls,
+; 歌单导入导出 pure in-memory M3U/M3U8 core.  There are no imports, I/O calls,
 ; heap allocations, globals, or retained pointers to caller input.
 ;
 ; m3u_core_parse(src, src_bytes, output, output_bytes)

@@ -167,7 +167,7 @@ lyrics_load:
     jz .close_invalid
     mov rcx, [rsp+0x40]
     call [__imp_CloseHandle]
-    ; 修复 F-22：v2 必须覆盖 44×4096 字节记录区
+    ; 修复 帧长度校验：v2 必须覆盖 44×4096 字节记录区
     cmp dword [rsp+0x48], LEGACY_MAX_TRACKS*LYRIC_RAW_BYTES
     jb .invalid_closed
     ; v2 -> v3：旧 44 条记录中导入曲目位于 12..43，前移到 0..31，尾部清零
@@ -207,7 +207,7 @@ lyrics_load:
     jz .close_invalid
     mov rcx, [rsp+0x40]
     call [__imp_CloseHandle]
-    ; 修复 F-22：v3 必须覆盖完整 256×4096 字节记录区
+    ; 修复 帧长度校验：v3 必须覆盖完整 256×4096 字节记录区
     cmp dword [rsp+0x48], LYRIC_TOTAL_BYTES-16
     jb .invalid_closed
     mov dword [rsp+0x60], 1
@@ -273,7 +273,7 @@ lyrics_save:
     add rsp, 0x68
     ret
 
-; 清空导入曲目槽位的原始歌词记录并持久化（修复 R1/F-06）
+; 清空导入曲目槽位的原始歌词记录并持久化（修复 清槽隔离）
 lyrics_clear_imported:
     push rdi
     sub rsp, 0x30

@@ -133,7 +133,7 @@ load_library:
     mov [rsp+0x44], eax
     mov rcx, [rsp+0x38]
     call [__imp_CloseHandle]
-    ; 修复 F-15：ReadFile 失败或 UTF-16 字节数为奇数时拒绝解析
+    ; 修复 边界校验：ReadFile 失败或 UTF-16 字节数为奇数时拒绝解析
     cmp dword [rsp+0x44], 0
     je .load_fail
     mov eax, [rsp+0x40]
@@ -570,7 +570,7 @@ clear_import_library:
     call bass_release_stream
 .current_ok:
     mov dword [rel g_track_count], TRACK_COUNT
-    ; 修复 R1/F-06：清空导入槽位的元数据/歌词并释放封面缓存，避免新曲目复用下标串用旧数据
+    ; 修复 清槽隔离：清空导入槽位的元数据/歌词并释放封面缓存，避免新曲目复用下标串用旧数据
     call metadata_clear_imported
     call lyrics_clear_imported
     call cover_dispose

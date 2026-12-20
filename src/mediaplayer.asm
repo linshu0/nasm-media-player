@@ -546,7 +546,7 @@ Entry:
     call ensure_single_instance
     test eax, eax
     jz .single_exit
-    ; F-11 阶段2：身份册先于旧 library.dat 初始化；加载/新建失败不阻断旧曲库启动。
+    ; 稳定ID侧存 阶段2：身份册先于旧 library.dat 初始化；加载/新建失败不阻断旧曲库启动。
     xor ecx, ecx
     call identity_runtime_init
     call settings_load
@@ -629,7 +629,7 @@ Entry:
 %if ENABLE_DESKTOP_LYRICS
     call desktop_lyrics_sync
 %endif
-    ; F-21：启动状态确定后只做一次调度核算，由唯一 Timer owner 决定启停。
+    ; 历史校验：启动状态确定后只做一次调度核算，由唯一 Timer owner 决定启停。
     call timer_sync
 
 .message_loop:
@@ -1134,7 +1134,7 @@ init_app_path:
 ; ============================================================
 PATH_BUF_CHARS equ MEDIA_PATH_CAPACITY_CHARS
 ; rcx=目标, rdx=源；返回 eax=1 完整复制，0 源为空/超长（目标置空串）
-; 修复 F-01/F-05/F-23：不再静默截断，调用方可判断失败
+; 修复 历史校验/历史校验/历史校验：不再静默截断，调用方可判断失败
 path_copy:
     sub rsp, 0x38
     mov [rsp+0x20], rcx
@@ -1166,7 +1166,7 @@ path_copy:
     ret
 
 ; rcx=目标, rdx=后缀；返回 eax=1 完整追加，0 空间不足/无效（目标保持不变）
-; 修复 F-01/F-05/F-23：不再静默截断
+; 修复 历史校验/历史校验/历史校验：不再静默截断
 path_append:
     sub rsp, 0x38
     mov [rsp+0x20], rcx
@@ -1376,7 +1376,7 @@ font_pick_custom:
     ret
 
 ; ============================================================
-; 图标字体探测与回退（修复 F-03/R2 Win10 缺失 Segoe Fluent Icons）
+; 图标字体探测与回退（修复 历史校验/历史回归 Win10 缺失 Segoe Fluent Icons）
 ; ============================================================
 ; rcx=字体族名，edx=映射列（0=Fluent/原始，1=MDL2）；返回 eax=1
 ; 仅在 GDI 实际选中该字体且所需 glyph 全部存在时接受。
@@ -1863,14 +1863,14 @@ get_solid_brush:
     add rsp, 0x48
     ret
 .create:
-    mov [rsp+0x28], eax          ; 实际探测到的空槽（修复 F-02）
+    mov [rsp+0x28], eax          ; 实际探测到的空槽（修复 历史校验）
     mov ecx, [rsp+0x20]
     call [__imp_CreateSolidBrush]
     mov [rsp+0x30], rax
     mov edx, [rel g_brush_cache_count]
     cmp edx, 64
     jl .insert
-    ; 缓存满：释放旧句柄并重置哈希表，避免无管理对象泄漏（F-02）
+    ; 缓存满：释放旧句柄并重置哈希表，避免无管理对象泄漏（历史校验）
     mov dword [rsp+0x38], 0
 .clear_loop:
     mov eax, [rsp+0x38]
@@ -1955,7 +1955,7 @@ get_solid_pen:
     add rsp, 0x48
     ret
 .create:
-    mov [rsp+0x28], eax          ; 实际探测到的空槽（修复 F-02）
+    mov [rsp+0x28], eax          ; 实际探测到的空槽（修复 历史校验）
     xor ecx, ecx
     mov edx, 1
     mov r8d, [rsp+0x20]
@@ -1964,7 +1964,7 @@ get_solid_pen:
     mov edx, [rel g_pen_cache_count]
     cmp edx, 32
     jl .insert
-    ; 缓存满：释放并重置（F-02）
+    ; 缓存满：释放并重置（历史校验）
     mov dword [rsp+0x38], 0
 .clear_loop:
     mov eax, [rsp+0x38]
@@ -2487,7 +2487,7 @@ WndProc:
 .dpichanged:
     cmp dword [rel g_dpi_override], 0
     jne .dpichanged_done
-    ; 修复 F-12/R8：wParam 低字=新 DPI X、高字=新 DPI Y；校验两方向，优先取有效 X，否则取有效 Y
+    ; 修复 历史校验/历史回归：wParam 低字=新 DPI X、高字=新 DPI Y；校验两方向，优先取有效 X，否则取有效 Y
     mov eax, r14d
     and eax, 0xFFFF
     mov edx, r14d
@@ -2765,7 +2765,7 @@ WndProc:
     xor eax, eax
     jmp .ret
 .key_refresh:
-    ; FEAT-02/F5: only an enabled, non-editing main window may refresh cached
+    ; 文件状态/F5: only an enabled, non-editing main window may refresh cached
     ; file state.  Ignore auto-repeat and preserve all navigation/playback data.
     cmp r14d, VK_F5
     jne .def
@@ -3360,7 +3360,7 @@ col_drag_update:
     ret
 
 ; ============================================================
-; FEAT-15 拖动排序窗口协调（纯顺序模型见 drag_reorder.inc）
+; 拖动排序 拖动排序窗口协调（纯顺序模型见 drag_reorder.inc）
 ; ============================================================
 
 drag_reorder_clear_failure:
@@ -4872,7 +4872,7 @@ toggle_play_sim:
     ret
 
 ; ============================================================
-; F-21：唯一窗口 Timer owner。
+; 历史校验：唯一窗口 Timer owner。
 ; 状态是唯一依据：淡入淡出 20 ms；播放、队列延迟保存或 SMTC 待同步
 ; 为 200 ms；桌面歌词可见且其余任务空闲时降到 1 s；否则停用。
 ; ============================================================
@@ -7411,17 +7411,17 @@ draw_player_bar:
     add r8d, 10
     mov r9d, 155
     call text_line
-    ; FEAT-07 feedback is an in-app, non-modal status line.  A summary exists
+    ; 播放失败跳过 feedback is an in-app, non-modal status line.  A summary exists
     ; only after a real failure; the next normal attempt begins a new cycle and
     ; restores the artist row automatically.
-    cmp dword [rel g_feat07_cycle_failures], 0
+    cmp dword [rel g_playback_skip_cycle_failures], 0
     je .pb_artist
-    cmp dword [rel g_feat07_summary_status], F07_STATUS_SUCCESS
-    je .pb_feat07_status
-    cmp dword [rel g_feat07_summary_status], F07_STATUS_STOPPED
+    cmp dword [rel g_playback_skip_summary_status], PLAYBACK_SKIP_STATUS_SUCCESS
+    je .pb_playback_skip_status
+    cmp dword [rel g_playback_skip_summary_status], PLAYBACK_SKIP_STATUS_STOPPED
     jne .pb_artist
-.pb_feat07_status:
-    call feat07_skip_status_text
+.pb_playback_skip_status:
+    call playback_skip_skip_status_text
     mov rcx, rax
     SET_TEXT g_font_11, g_clr_text2, FLAG_LEFT, 18
     mov edx, 68
@@ -7991,7 +7991,7 @@ font_slots:
     dq 0
 
 %include "file_state.inc"
-%include "feat07_skip.inc"
+%include "playback_skip.inc"
 %include "import_task.inc"
 %include "import_progress_ui.inc"
 %include "extras.inc"
@@ -8008,11 +8008,11 @@ font_slots:
 %include "library.inc"
 %include "playlists.inc"
 %include "m3u_core.inc"
-%include "m3u_feat09.inc"
+%include "m3u_playlist.inc"
 %include "hotkey_config.inc"
 %include "hotkey_runtime.inc"
 %include "features.inc"
-%include "feat07_integration.inc"
+%include "playback_skip_integration.inc"
 %include "batch_undo.inc"
 %include "batch.inc"
 %include "settings.inc"

@@ -53,7 +53,7 @@ s_batch_undo_failed:
 
 section .text
 
-; ---------- FEAT-16 事务暂存与结果 ----------
+; ---------- 批量撤销 事务暂存与结果 ----------
 batch_begin_stage:
     mov dword [rel g_batch_stage_changed_count], 0
     mov dword [rel g_batch_stage_snapshot_count], 0

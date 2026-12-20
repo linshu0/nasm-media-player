@@ -99,12 +99,12 @@ CMD_FONT_HARMONY equ 0x123D
 CMD_FONT_SYSTEM equ 0x123E
 CMD_FONT_CUSTOM equ 0x123F
 
-; F-11 阶段3：隔离集成夹具需要配置进程内队列/路径夹具；不改变接口行为。
+; 稳定ID侧存 阶段3：隔离集成夹具需要配置进程内队列/路径夹具；不改变接口行为。
 global queue_save_file, queue_save_file_no_notify
 global queue_load_file, queue_build_path, write_file_atomic
 global g_queue_count, g_queue_order, g_queue_buf, g_queue_path, g_queue_dirty
 global g_track_count, g_path_buf
-; FEAT-12 无窗口夹具通过真实 rebuild/filter 链检查计数、顺序与排序。
+; 搜索增强 无窗口夹具通过真实 rebuild/filter 链检查计数、顺序与排序。
 global rebuild_view, g_view_count, g_view_order, g_sort_mode, g_sort_desc
 global custom_sync, custom_save_file, custom_save_file_no_notify, custom_build_path
 global custom_flush_dirty, g_custom_order, g_custom_count, g_custom_buf, g_custom_path
@@ -147,7 +147,7 @@ g_col_duration_w resd 1
 g_col_format_w  resd 1
 g_col_drag      resd 1
 g_col_drag_left resd 1
-; FEAT-15 窗口交互状态；顺序模型位于 drag_reorder.inc。
+; 拖动排序 窗口交互状态；顺序模型位于 drag_reorder.inc。
 g_drag_reorder_ui          resd 1
 g_drag_reorder_start_x     resd 1
 g_drag_reorder_start_y     resd 1
@@ -344,7 +344,7 @@ queue_load_file:
     jle .count_ok
     mov eax, MAX_TRACKS
 .count_ok:
-    ; 修复 F-22：校验实际字节数覆盖 header + count×4，拒绝截断文件
+    ; 修复 帧长度校验：校验实际字节数覆盖 header + count×4，拒绝截断文件
     mov ecx, eax
     shl ecx, 2
     add ecx, 16
@@ -610,7 +610,7 @@ custom_sync:
     jle .count_ok2
     mov eax, MAX_TRACKS
 .count_ok2:
-    ; 修复 F-22：校验实际字节数覆盖 header + count×4，拒绝截断文件
+    ; 修复 帧长度校验：校验实际字节数覆盖 header + count×4，拒绝截断文件
     mov ecx, eax
     shl ecx, 2
     add ecx, 16
@@ -834,7 +834,7 @@ queue_add_track:
     ret
 
 ; 仅修改内存的队列移除（不写盘、不重建视图）；eax=1 已移除，0 未找到
-; 修复 R4/F-09：供批量移除循环复用
+; 修复 批量保存：供批量移除循环复用
 queue_remove_track_raw:
     sub rsp, 0x38
     mov [rsp+0x20], ecx
@@ -3102,10 +3102,10 @@ handle_menu_command:
     call playlist_clear_cover
     jmp .done
 .playlist_import_m3u:
-    call m3u_feat09_ui_import_ctx
+    call m3u_playlist_ui_import_ctx
     jmp .done
 .playlist_export_m3u:
-    call m3u_feat09_ui_export_ctx
+    call m3u_playlist_ui_export_ctx
     jmp .done
 .track_playlist_remove:
     mov ecx, [rel g_view]

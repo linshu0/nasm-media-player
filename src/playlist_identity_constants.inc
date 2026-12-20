@@ -1,4 +1,4 @@
-; F-11 阶段6：用户歌单稳定成员引用侧存 v1。
+; 稳定ID侧存 阶段6：用户歌单稳定成员引用侧存 v1。
 ; 旧 playlists.dat（magic 0x4C50504D、v3）的字节、大小、版本均不改变。
 
 PLAYLIST_IDS_VERSION         equ 1

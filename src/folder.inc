@@ -89,7 +89,7 @@ folder_import_recursive:
     call import_task_should_cancel
     test eax, eax
     jnz .full_stop
-    ; 修复 F-04：曲目容量已满时立即停止整个目录树遍历
+    ; 修复 导入容量：曲目容量已满时立即停止整个目录树遍历
     cmp dword [rel g_track_count], MAX_TRACKS
     jge .full_stop
     lea r8, [rsp+0x460+44]
@@ -168,7 +168,7 @@ open_folder_dialog:
     mov edx, 2
     call [__imp_CoInitializeEx]
     mov [rsp+0x60], eax
-    ; 修复 F-15：HRESULT < 0（如 RPC_E_CHANGED_MODE）时不得继续调用 Shell API
+    ; 修复 边界校验：HRESULT < 0（如 RPC_E_CHANGED_MODE）时不得继续调用 Shell API
     test eax, eax
     js .done
     mov rax, [rel g_hwnd]

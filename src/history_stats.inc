@@ -1,4 +1,4 @@
-; FEAT-14 independent, caller-timed playback statistics core.
+; 播放统计 independent, caller-timed playback statistics core.
 ; Assembled directly as a Windows x64 NASM module. It performs no file I/O,
 ; graphics work, timer calls, or external calls. Times and elapsed playback are
 ; supplied explicitly. Access must be serialized by a future UI integration.

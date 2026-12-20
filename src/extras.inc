@@ -130,7 +130,7 @@ bass_get_proc:
 
 bass_init:
     sub rsp, 0x48
-    ; 修复 F-18：阶段化初始化并记录失败阶段/缺失导出，失败时完整回滚
+    ; 修复 阶段初始化：阶段化初始化并记录失败阶段/缺失导出，失败时完整回滚
     mov dword [rel g_bass_ok], 0
     mov qword [rel g_bass_hmod], 0
     mov dword [rel g_bass_fail_stage], 0
@@ -396,13 +396,13 @@ bass_open_play_stream:
 ; the recovery began manually or automatically.
 bass_start_current:
     sub rsp, 0x28
-    mov ecx, F07_FEEDBACK_MANUAL
+    mov ecx, PLAYBACK_SKIP_FEEDBACK_MANUAL
     cmp dword [rel g_bass_start_auto_request], 0
     je .kind_ready
     mov dword [rel g_bass_start_auto_request], 0
     xor ecx, ecx
 .kind_ready:
-    call feat07_integration_prepare
+    call playback_skip_integration_prepare
     call bass_start_current_cycle
     add rsp, 0x28
     ret
@@ -411,14 +411,14 @@ bass_start_current:
 ; the same track.  With repeat-one a failure stops after this one real attempt.
 bass_start_current_automatic:
     sub rsp, 0x28
-    mov ecx, F07_FEEDBACK_AUTOMATIC
-    call feat07_integration_prepare
+    mov ecx, PLAYBACK_SKIP_FEEDBACK_AUTOMATIC
+    call playback_skip_integration_prepare
     call bass_start_current_cycle
     add rsp, 0x28
     ret
 
-; Map BASS_ErrorGetCode into the small FEAT-07 enum.  Open failures also refresh
-; FEAT-02 file state so a missing path is distinguishable from an unreadable or
+; Map BASS_ErrorGetCode into the small 播放失败跳过 enum.  Open failures also refresh
+; 文件状态 file state so a missing path is distinguishable from an unreadable or
 ; decoder-rejected existing file.  edx=0 open, edx=1 ChannelPlay.
 bass_playback_error_code:
     sub rsp, 0x38
@@ -436,21 +436,21 @@ bass_playback_error_code:
     call file_state_refresh_slot
     cmp eax, FILE_STATE_MISSING
     jne .native
-    mov eax, F07_ERROR_FILE_MISSING
+    mov eax, PLAYBACK_SKIP_ERROR_FILE_MISSING
     jmp .done
 .native:
     mov ecx, [rsp+0x24]
     mov edx, [rsp+0x20]
-    call feat07_error_from_bass
+    call playback_skip_error_from_bass
     jmp .done
 .unknown:
-    mov eax, F07_ERROR_UNKNOWN
+    mov eax, PLAYBACK_SKIP_ERROR_UNKNOWN
 .done:
     add rsp, 0x38
     ret
 
 ; The sole real open/ChannelPlay attempt loop.  The cycle must already be
-; prepared by bass_start_current*, or by feat07_integration_recover after a
+; prepared by bass_start_current*, or by playback_skip_integration_recover after a
 ; resume-time failure.  It returns only after a real success or bounded stop.
 bass_start_current_cycle:
     sub rsp, 0x38
@@ -482,7 +482,7 @@ bass_start_current_cycle:
     ; Success is the first point at which the history list and statistics may
     ; change.  Failed candidates above never reach these calls.
     mov ecx, [rel g_current]
-    call feat07_skip_mark_success
+    call playback_skip_skip_mark_success
     call history_stats_integration_begin_current
     mov ecx, [rel g_current]
     call queue_add_track
@@ -493,10 +493,10 @@ bass_start_current_cycle:
     ret
 
 .backend_failed:
-    mov dword [rsp+0x20], F07_ERROR_BACKEND
+    mov dword [rsp+0x20], PLAYBACK_SKIP_ERROR_BACKEND
     jmp .recover
 .path_missing:
-    mov dword [rsp+0x20], F07_ERROR_FILE_MISSING
+    mov dword [rsp+0x20], PLAYBACK_SKIP_ERROR_FILE_MISSING
     jmp .recover
 .open_failed:
     xor edx, edx
@@ -511,8 +511,8 @@ bass_start_current_cycle:
     call bass_playback_fail
     mov ecx, [rel g_current]
     mov edx, [rsp+0x20]
-    call feat07_skip_note_failure
-    call feat07_skip_choose_next
+    call playback_skip_skip_note_failure
+    call playback_skip_skip_choose_next
     test eax, eax
     js .stopped
     mov [rel g_current], eax
@@ -577,7 +577,7 @@ bass_apply_playing:
     mov eax, 1
     jmp .done
 .backend_failed:
-    mov dword [rsp+0x20], F07_ERROR_BACKEND
+    mov dword [rsp+0x20], PLAYBACK_SKIP_ERROR_BACKEND
     jmp .recover
 .play_failed:
     mov edx, 1
@@ -586,8 +586,8 @@ bass_apply_playing:
 .recover:
     call bass_playback_fail
     mov ecx, [rsp+0x20]
-    mov edx, F07_FEEDBACK_MANUAL
-    call feat07_integration_recover
+    mov edx, PLAYBACK_SKIP_FEEDBACK_MANUAL
+    call playback_skip_integration_recover
 .done:
     add rsp, 0x28
     ret
@@ -632,7 +632,7 @@ copy_basename:
     mov r11, r8                   ; 记住最后一个分隔符后的文件名起点
     jmp .scan
 .copy:
-    mov r8, r11                   ; 扫描结束 R8 指向 NUL，必须回到文件名起点再复制
+    mov r8, r11                   ; 扫描结束 历史回归 指向 NUL，必须回到文件名起点再复制
     xor eax, eax
 .loop:
     movzx r11d, word [r8+rax*2]
@@ -966,7 +966,7 @@ import_audio_path:
     call media_path_fits_storage
     test eax, eax
     jz .path_reject
-    ; F-19 集成修复：RCX 是 Win64 易失参数，上面的检查调用不保证保留它。
+    ; 文本策略 集成修复：RCX 是 Win64 易失参数，上面的检查调用不保证保留它。
     mov rcx, [rsp+0x28]
     call find_track_by_path
     cmp eax, 0
@@ -1262,8 +1262,8 @@ import_audio_path:
     ; then use the same bounded recovery as any explicit playback request.
     call bass_playback_fail
     mov ecx, [rsp+0x74]
-    mov edx, F07_FEEDBACK_MANUAL
-    call feat07_integration_recover
+    mov edx, PLAYBACK_SKIP_FEEDBACK_MANUAL
+    call playback_skip_integration_recover
     call save_library
     call invalidate_window
 .show_import_capacity_feedback:

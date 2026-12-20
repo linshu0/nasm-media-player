@@ -1,4 +1,4 @@
-; FEAT-02 independent file-state service.
+; 文件状态 independent file-state service.
 ; This module is explicit-only: nothing in production calls it yet.
 
 bits 64

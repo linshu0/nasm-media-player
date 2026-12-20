@@ -1,5 +1,5 @@
 ; ============================================================
-; F-11 阶段3：队列稳定引用侧存（queue_ids_v1.dat）
+; 稳定ID侧存 阶段3：队列稳定引用侧存（queue_ids_v1.dat）
 ;
 ; v1 头 48 字节：magic(8)、version(4)、header_size(4)、generation(8)、
 ; 旧 queue.dat FNV-64 摘要(8)、count(4)、保留(4)、checksum(8)。其后是
@@ -242,7 +242,7 @@ queue_identity_load:
     cmp dword [rsp+0x58], 0
     jne .size_bad_close
     mov [rsp+0x50], rax
-    ; BUG-01/V24-01：超过最大合法结构长度直接拒绝，绝不截短后解析部分内容。
+    ; 缺陷修复/容量告警：超过最大合法结构长度直接拒绝，绝不截短后解析部分内容。
     cmp rax, QUEUE_IDS_MAX_FILE_SIZE
     ja .size_bad_close
     mov r8d, eax

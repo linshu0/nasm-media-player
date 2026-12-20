@@ -1280,7 +1280,7 @@ draw_set_head_controls:
     mov [rel g_set_head_density_rect+8], eax
     add edx, SET_HEAD_SEG_H
     mov [rel g_set_head_density_rect+12], edx
-    ; 修复 F-08/R6：搜索过滤时头部控件与卡片一致，只绘制/响应匹配的控件
+    ; 修复 历史校验/历史回归：搜索过滤时头部控件与卡片一致，只绘制/响应匹配的控件
     cmp dword [rel g_search_len], 0
     je .draw_head_font
     test dword [rel g_set_search_head_mask], 1
