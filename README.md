@@ -2,7 +2,7 @@
 
 使用 **NASM x64 汇编**编写的 Windows 原生界面本地音乐播放器。项目是 AI 生成代码的实验性作品（见 [AI 项目声明](AI_DISCLOSURE.md)），不是成熟商业软件；请先读[已知问题与限制](docs/KNOWN_ISSUES.md)并备份数据。
 
-本仓库是 **v2.5 本地发布源码**。BASS/BASS_FX、字体等第三方二进制不随源码仓库分发，许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。v2.5发布包需由发布者上传到 GitHub；上传前线上 Release 最新仍是 [v2.4](https://github.com/linshu0/nasm-media-player/releases/tag/v2.4)。
+本仓库是 **v2.5 发布源码**，可运行包已发布在 [GitHub Releases v2.5](https://github.com/linshu0/nasm-media-player/releases/tag/v2.5)。BASS/BASS_FX、字体等第三方二进制不随源码仓库分发，许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ## v2.5 相比 v2.4
 
