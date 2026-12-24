@@ -1,5 +1,5 @@
 ; ============================================================
-; 稳定ID侧存 阶段 2：独立身份册的进程内生命周期与曲目槽映射
+;  阶段 2：独立身份册的进程内生命周期与曲目槽映射
 ;
 ; 身份册与旧 library.dat 分开保存。本模块只在内存中维护 g_tracks 的
 ; 并行槽位 ID；TRACK_SIZE、TRACK 结构和七种旧 DAT 均不改变。
@@ -17,11 +17,17 @@ IDENTITY_RUNTIME_LOAD_EXISTING equ 1
 global identity_runtime_init, identity_runtime_tidy
 global identity_runtime_assign, identity_runtime_flush
 global identity_runtime_prepare_clear, identity_runtime_clear_slots
+global identity_runtime_clear_prepare, identity_runtime_clear_commit
+global identity_runtime_clear_restore
 global identity_runtime_get_track_id
 global identity_runtime_resolve_id
 global identity_runtime_get_generation, identity_runtime_get_next_id
 global identity_runtime_relink_prepare, identity_runtime_relink_commit
 global identity_runtime_relink_restore
+global identity_runtime_prepare_remove_id
+global identity_runtime_prepare_remove_ids
+global identity_runtime_remove_commit, identity_runtime_remove_finish
+global identity_runtime_remove_restore
 
 ; 只读诊断变量：由生命周期 API 维护，供界面/后续域接线和隔离测试查询。
 global g_identity_runtime_state, g_identity_runtime_pending_save
@@ -31,6 +37,10 @@ global g_identity_runtime_save_blocked, g_identity_runtime_save_attempts
 global g_identity_runtime_save_successes, g_identity_runtime_save_failures
 global g_identity_runtime_assign_failures
 global g_identity_runtime_test_fail_relink_save
+global g_identity_runtime_test_fail_remove_restore
+global g_identity_runtime_test_fail_clear_save
+global g_identity_runtime_test_fail_clear_restore
+global g_identity_runtime_clear_active
 
 section .bss
 align 8
@@ -53,6 +63,11 @@ g_identity_runtime_assign_failures  resd 1
 g_identity_runtime_relink_active      resd 1
 g_identity_runtime_relink_prior_pending resd 1
 g_identity_runtime_test_fail_relink_save resd 1
+g_identity_runtime_test_fail_remove_restore resd 1
+g_identity_runtime_remove_active resd 1
+g_identity_runtime_clear_active        resd 1
+g_identity_runtime_test_fail_clear_save resd 1
+g_identity_runtime_test_fail_clear_restore resd 1
 
 section .data
 s_track_identity_file:
@@ -105,6 +120,8 @@ identity_runtime_init:
     mov dword [rel g_identity_runtime_assign_failures], 0
     mov dword [rel g_identity_runtime_relink_active], 0
     mov dword [rel g_identity_runtime_relink_prior_pending], 0
+    mov dword [rel g_identity_runtime_remove_active], 0
+    mov dword [rel g_identity_runtime_clear_active], 0
     lea rdi, [rel g_identity_runtime_slot_ids]
     xor eax, eax
     mov ecx, MAX_TRACKS
@@ -162,6 +179,7 @@ identity_runtime_init:
     mov dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_READY
     mov dword [rel g_identity_runtime_load_status], IDENTITY_RUNTIME_LOAD_EXISTING
     mov dword [rel g_identity_runtime_pending_save], 0
+    mov dword [rel g_identity_runtime_remove_active], 0
     mov dword [rel g_identity_runtime_last_status], TRACK_IDENTITY_OK
     mov dword [rel g_identity_runtime_init_status], TRACK_IDENTITY_OK
     xor eax, eax
@@ -240,6 +258,8 @@ identity_runtime_flush:
     test eax, eax
     jnz .failed
     mov dword [rel g_identity_runtime_pending_save], 0
+    ; 库事务失败后的恢复也使用 flush 重试；文件已回到活动册后可结束事务。
+    mov dword [rel g_identity_runtime_remove_active], 0
     inc dword [rel g_identity_runtime_save_successes]
     mov dword [rel g_identity_runtime_last_status], TRACK_IDENTITY_OK
     xor eax, eax
@@ -258,11 +278,19 @@ identity_runtime_flush:
     add rsp, 0x38
     ret
 
-; 清库事务的身份册阶段。先保留内存前像，再把全部活动映射转墓碑并原子保存。
-; 只有保存成功才向调用者返回 OK；失败恢复前像，旧曲库和旧槽位仍完全可用。
-identity_runtime_prepare_clear:
+; 清库事务的第一阶段。先保留整册前像，再把全部活动映射转墓碑并原子保存。
+; 成功后事务保持 active，直到其余文件和 library.dat 提交完成；失败不留下新册。
+identity_runtime_clear_prepare:
     sub rsp, 0x38
     cmp dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_READY
+    jne .unavailable
+    cmp dword [rel g_identity_runtime_relink_active], 0
+    jne .unavailable
+    cmp dword [rel g_identity_runtime_remove_active], 0
+    jne .unavailable
+    cmp dword [rel g_identity_runtime_clear_active], 0
+    jne .unavailable
+    cmp dword [rel g_identity_runtime_save_blocked], 0
     jne .unavailable
     lea rcx, [rel g_identity_runtime_book]
     lea rdx, [rel g_identity_runtime_snapshot]
@@ -275,16 +303,21 @@ identity_runtime_prepare_clear:
     test eax, eax
     jnz .done
     inc dword [rel g_identity_runtime_save_attempts]
+    cmp dword [rel g_identity_runtime_test_fail_clear_save], 0
+    jne .save_failed_test
     lea rcx, [rel g_identity_runtime_book]
     lea rdx, [rel g_identity_runtime_path]
     call identity_save
     test eax, eax
     jnz .save_failed
     mov dword [rel g_identity_runtime_pending_save], 0
+    mov dword [rel g_identity_runtime_clear_active], 1
     inc dword [rel g_identity_runtime_save_successes]
     mov dword [rel g_identity_runtime_last_status], TRACK_IDENTITY_OK
     xor eax, eax
     jmp .done
+.save_failed_test:
+    mov eax, TRACK_IDENTITY_IO_ERROR
 .save_failed:
     mov [rsp+0x20], eax
     inc dword [rel g_identity_runtime_save_failures]
@@ -309,6 +342,349 @@ identity_runtime_prepare_clear:
     add rsp, 0x38
     ret
 
+; 其余域和旧曲库均已落盘后才关闭身份册墓碑事务。
+identity_runtime_clear_commit:
+    cmp dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_READY
+    jne .invalid
+    cmp dword [rel g_identity_runtime_clear_active], 0
+    je .invalid
+    mov dword [rel g_identity_runtime_clear_active], 0
+    mov dword [rel g_identity_runtime_pending_save], 0
+    xor eax, eax
+    ret
+.invalid:
+    mov eax, TRACK_IDENTITY_INVALID
+    ret
+
+; 清库后续阶段失败时的补偿。前像保留到实际写回成功，因此保存失败可原样重试；
+; 内存册先恢复，磁盘册仍维持墓碑时也不会继续消费新映射。
+identity_runtime_clear_restore:
+    sub rsp, 0x28
+    cmp dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_READY
+    jne .invalid
+    cmp dword [rel g_identity_runtime_clear_active], 0
+    je .invalid
+    lea rcx, [rel g_identity_runtime_book]
+    lea rdx, [rel g_identity_runtime_snapshot]
+    mov r8d, TRACK_IDENTITY_FILE_SIZE
+    call identity_deserialize
+    test eax, eax
+    jnz .memory_fault
+    inc dword [rel g_identity_runtime_save_attempts]
+    cmp dword [rel g_identity_runtime_test_fail_clear_restore], 0
+    je .clear_restore_save
+    mov dword [rel g_identity_runtime_test_fail_clear_restore], 0
+    jmp .save_failed_test
+.clear_restore_save:
+    lea rcx, [rel g_identity_runtime_snapshot]
+    lea rdx, [rel g_identity_runtime_path]
+    call identity_save
+    test eax, eax
+    jnz .save_failed
+    mov dword [rel g_identity_runtime_clear_active], 0
+    mov dword [rel g_identity_runtime_pending_save], 0
+    inc dword [rel g_identity_runtime_save_successes]
+    mov dword [rel g_identity_runtime_last_status], TRACK_IDENTITY_OK
+    xor eax, eax
+    add rsp, 0x28
+    ret
+.save_failed_test:
+    mov eax, TRACK_IDENTITY_IO_ERROR
+.save_failed:
+    inc dword [rel g_identity_runtime_save_failures]
+    mov [rel g_identity_runtime_last_status], eax
+    add rsp, 0x28
+    ret
+.memory_fault:
+    mov dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_FAULT
+    mov dword [rel g_identity_runtime_save_blocked], 1
+    mov eax, TRACK_IDENTITY_IO_ERROR
+    add rsp, 0x28
+    ret
+.invalid:
+    mov eax, TRACK_IDENTITY_INVALID
+    add rsp, 0x28
+    ret
+
+; 旧接口保持一次调用即完成清库身份提交；新事务使用上面三个显式阶段。
+identity_runtime_prepare_clear:
+    sub rsp, 0x28
+    call identity_runtime_clear_prepare
+    test eax, eax
+    jnz .done
+    call identity_runtime_clear_commit
+.done:
+    add rsp, 0x28
+    ret
+
+;  ：只把一个活动 ID 转墓碑并先提交身份册。成功时保留完整的
+; 活动册前像，供随后 library.dat 写失败时精准恢复。要求没有旁挂待保存
+; 变更，避免本事务顺带提交无关 ID。
+; rcx=稳定 ID；返回 TRACK_IDENTITY_OK 或验证/保存错误。
+identity_runtime_prepare_remove_id:
+    sub rsp, 0x38
+    mov [rsp+0x20], rcx
+    cmp dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_READY
+    jne .unavailable
+    test rcx, rcx
+    jz .invalid
+    cmp dword [rel g_identity_runtime_pending_save], 0
+    jne .unavailable
+    cmp dword [rel g_identity_runtime_relink_active], 0
+    jne .unavailable
+    cmp dword [rel g_identity_runtime_remove_active], 0
+    jne .unavailable
+    cmp dword [rel g_identity_runtime_clear_active], 0
+    jne .unavailable
+    lea rcx, [rel g_identity_runtime_book]
+    lea rdx, [rel g_identity_runtime_snapshot]
+    mov r8d, TRACK_IDENTITY_FILE_SIZE
+    call identity_serialize
+    test eax, eax
+    jnz .done
+    lea rcx, [rel g_identity_runtime_book]
+    mov rdx, [rsp+0x20]
+    call identity_remove_id
+    test eax, eax
+    jnz .done
+    inc dword [rel g_identity_runtime_save_attempts]
+    lea rcx, [rel g_identity_runtime_book]
+    lea rdx, [rel g_identity_runtime_path]
+    call identity_save
+    test eax, eax
+    jnz .save_failed
+    mov dword [rel g_identity_runtime_pending_save], 0
+    mov dword [rel g_identity_runtime_remove_active], 1
+    inc dword [rel g_identity_runtime_save_successes]
+    mov dword [rel g_identity_runtime_last_status], TRACK_IDENTITY_OK
+    xor eax, eax
+    jmp .done
+.save_failed:
+    mov [rsp+0x28], eax
+    inc dword [rel g_identity_runtime_save_failures]
+    mov [rel g_identity_runtime_last_status], eax
+    lea rcx, [rel g_identity_runtime_book]
+    lea rdx, [rel g_identity_runtime_snapshot]
+    mov r8d, TRACK_IDENTITY_FILE_SIZE
+    call identity_deserialize
+    test eax, eax
+    jz .save_restored
+    mov dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_FAULT
+    mov dword [rel g_identity_runtime_save_blocked], 1
+    jmp .done
+.save_restored:
+    mov eax, [rsp+0x28]
+    jmp .done
+.unavailable:
+    mov eax, TRACK_IDENTITY_INVALID
+    mov [rel g_identity_runtime_last_status], eax
+    jmp .done
+.invalid:
+    mov eax, TRACK_IDENTITY_INVALID
+.done:
+    add rsp, 0x38
+    ret
+
+;  ：一个已核验的稳定 ID 数组作为同一身份册事务。仅序列化一次、
+; 只保存一次；任一 ID 无法墓碑化时恢复刚捕获的活动册前像，不触碰磁盘。
+; 成功后的 remove_active 与单 ID 入口语义相同，提交侧存或 library.dat 失败
+; 时由 identity_runtime_remove_restore 原子恢复整册。
+; rcx=QWORD ID 数组，edx=1..MAX_TRACKS 个项。
+identity_runtime_prepare_remove_ids:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 0x30
+    mov r12, rcx
+    mov r13d, edx
+    mov r14d, 0
+    test r12, r12
+    jz .invalid
+    test r13d, r13d
+    jz .invalid
+    cmp r13d, MAX_TRACKS
+    ja .invalid
+    cmp dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_READY
+    jne .unavailable
+    cmp dword [rel g_identity_runtime_pending_save], 0
+    jne .unavailable
+    cmp dword [rel g_identity_runtime_relink_active], 0
+    jne .unavailable
+    cmp dword [rel g_identity_runtime_remove_active], 0
+    jne .unavailable
+    cmp dword [rel g_identity_runtime_clear_active], 0
+    jne .unavailable
+    cmp dword [rel g_identity_runtime_save_blocked], 0
+    jne .unavailable
+
+    lea rcx, [rel g_identity_runtime_book]
+    lea rdx, [rel g_identity_runtime_snapshot]
+    mov r8d, TRACK_IDENTITY_FILE_SIZE
+    call identity_serialize
+    test eax, eax
+    jnz .done
+.remove_loop:
+    cmp r14d, r13d
+    jae .save
+    mov rdx, [r12+r14*8]
+    test rdx, rdx
+    jz .remove_failed
+    lea rcx, [rel g_identity_runtime_book]
+    call identity_remove_id
+    test eax, eax
+    jnz .remove_failed
+    inc r14d
+    jmp .remove_loop
+
+.save:
+    inc dword [rel g_identity_runtime_save_attempts]
+    lea rcx, [rel g_identity_runtime_book]
+    lea rdx, [rel g_identity_runtime_path]
+    call identity_save
+    test eax, eax
+    jnz .save_failed
+    mov dword [rel g_identity_runtime_pending_save], 0
+    mov dword [rel g_identity_runtime_remove_active], 1
+    inc dword [rel g_identity_runtime_save_successes]
+    mov dword [rel g_identity_runtime_last_status], TRACK_IDENTITY_OK
+    xor eax, eax
+    jmp .done
+
+.remove_failed:
+    mov [rsp+0x20], eax
+    lea rcx, [rel g_identity_runtime_book]
+    lea rdx, [rel g_identity_runtime_snapshot]
+    mov r8d, TRACK_IDENTITY_FILE_SIZE
+    call identity_deserialize
+    test eax, eax
+    jz .pre_save_restored
+    mov dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_FAULT
+    mov dword [rel g_identity_runtime_save_blocked], 1
+    jmp .done
+.pre_save_restored:
+    mov eax, [rsp+0x20]
+    mov [rel g_identity_runtime_last_status], eax
+    jmp .done
+
+.save_failed:
+    mov [rsp+0x24], eax
+    inc dword [rel g_identity_runtime_save_failures]
+    mov [rel g_identity_runtime_last_status], eax
+    lea rcx, [rel g_identity_runtime_book]
+    lea rdx, [rel g_identity_runtime_snapshot]
+    mov r8d, TRACK_IDENTITY_FILE_SIZE
+    call identity_deserialize
+    test eax, eax
+    jz .save_restored
+    mov dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_FAULT
+    mov dword [rel g_identity_runtime_save_blocked], 1
+    jmp .done
+.save_restored:
+    mov eax, [rsp+0x24]
+    jmp .done
+.unavailable:
+    mov eax, TRACK_IDENTITY_INVALID
+    mov [rel g_identity_runtime_last_status], eax
+    jmp .done
+.invalid:
+    mov eax, TRACK_IDENTITY_INVALID
+    mov [rel g_identity_runtime_last_status], eax
+.done:
+    add rsp, 0x30
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ecx=已由 library.dat 成功提交的槽位。此函数只结束内存事务并丢掉悬空槽 ID；
+; 身份册墓碑已在 prepare 阶段落盘，墓碑记录和记录代次保持不变。
+identity_runtime_remove_commit:
+    cmp dword [rel g_identity_runtime_remove_active], 0
+    je .invalid
+    cmp dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_READY
+    jne .invalid
+    cmp ecx, MAX_TRACKS
+    jae .invalid
+    lea rdx, [rel g_identity_runtime_slot_ids]
+    mov qword [rdx+rcx*8], 0
+    mov dword [rel g_identity_runtime_pending_save], 0
+    mov dword [rel g_identity_runtime_remove_active], 0
+    mov dword [rel g_identity_runtime_last_status], TRACK_IDENTITY_OK
+    xor eax, eax
+    ret
+.invalid:
+    mov eax, TRACK_IDENTITY_INVALID
+    ret
+
+;  的 commit 会清掉传入槽位的并行 ID。 已按映射平移整个并行数组，
+; 目标槽此时属于原下一首曲目，不能再用旧槽号清理。此入口只结束已经先
+; 落盘的身份册墓碑事务；调用者负责保留已经验证的新 slot_ids。
+identity_runtime_remove_finish:
+    cmp dword [rel g_identity_runtime_remove_active], 0
+    je .invalid
+    cmp dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_READY
+    jne .invalid
+    mov dword [rel g_identity_runtime_pending_save], 0
+    mov dword [rel g_identity_runtime_remove_active], 0
+    mov dword [rel g_identity_runtime_last_status], TRACK_IDENTITY_OK
+    xor eax, eax
+    ret
+.invalid:
+    mov eax, TRACK_IDENTITY_INVALID
+    ret
+
+; library.dat 写失败后把身份册前像恢复并重新原子保存。保存仍失败时保留
+; pending 活动册前像，现有 identity_runtime_flush/tidy 会继续重试，不能把
+; 已恢复的内存册与墓碑文件当成成功提交。
+identity_runtime_remove_restore:
+    sub rsp, 0x38
+    cmp dword [rel g_identity_runtime_remove_active], 0
+    je .already_clean
+    cmp dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_READY
+    jne .invalid
+    lea rcx, [rel g_identity_runtime_book]
+    lea rdx, [rel g_identity_runtime_snapshot]
+    mov r8d, TRACK_IDENTITY_FILE_SIZE
+    call identity_deserialize
+    test eax, eax
+    jnz .done
+    mov dword [rel g_identity_runtime_pending_save], 1
+    cmp dword [rel g_identity_runtime_test_fail_remove_restore], 0
+    je .restore_save
+    mov dword [rel g_identity_runtime_test_fail_remove_restore], 0
+    mov eax, TRACK_IDENTITY_IO_ERROR
+    mov [rel g_identity_runtime_last_status], eax
+    jmp .done
+.restore_save:
+    inc dword [rel g_identity_runtime_save_attempts]
+    lea rcx, [rel g_identity_runtime_book]
+    lea rdx, [rel g_identity_runtime_path]
+    call identity_save
+    test eax, eax
+    jnz .save_failed
+    mov dword [rel g_identity_runtime_pending_save], 0
+    mov dword [rel g_identity_runtime_remove_active], 0
+    inc dword [rel g_identity_runtime_save_successes]
+    mov dword [rel g_identity_runtime_last_status], TRACK_IDENTITY_OK
+    xor eax, eax
+    jmp .done
+.save_failed:
+    inc dword [rel g_identity_runtime_save_failures]
+    mov [rel g_identity_runtime_last_status], eax
+    jmp .done
+.already_clean:
+    xor eax, eax
+    jmp .done
+.invalid:
+    mov eax, TRACK_IDENTITY_INVALID
+.done:
+    add rsp, 0x38
+    ret
+
 ; 旧曲目槽被清空后丢掉并行 ID；身份册中的墓碑映射仍保留。
 identity_runtime_clear_slots:
     lea rdi, [rel g_identity_runtime_slot_ids]
@@ -328,6 +704,10 @@ identity_runtime_relink_prepare:
     cmp dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_READY
     jne .unavailable
     cmp dword [rel g_identity_runtime_relink_active], 0
+    jne .unavailable
+    cmp dword [rel g_identity_runtime_clear_active], 0
+    jne .unavailable
+    cmp dword [rel g_identity_runtime_remove_active], 0
     jne .unavailable
     test rdx, rdx
     jz .invalid

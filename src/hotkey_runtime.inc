@@ -1,5 +1,5 @@
 ; ============================================================
-; 热键配置：热键配置 I/O、捕获与注册事务
+; ：热键配置 I/O、捕获与注册事务
 ; Win32 调用仅限用户实际重绑时执行；文件加载不创建窗口。
 ; ============================================================
 global g_hotkey_cfg, g_hotkey_candidate, g_hotkey_file_state
@@ -482,7 +482,7 @@ media_hotkeys_apply_candidate:
     add rsp, 0x48
     ret
 
-; 将一条绑定格式化到 r8 指向的 UTF-16 缓冲，显示实际 modifiers 与 VK。
+; 将一条绑定格式化到 r8 指向的 UT 缓冲，显示实际 modifiers 与 VK。
 hotkey_format_binding:
     sub rsp, 0x48
     mov [rsp+0x20], ecx

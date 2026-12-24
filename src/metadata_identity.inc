@@ -1,5 +1,5 @@
 ; ============================================================
-; 稳定ID侧存 阶段7：metadata.dat 槽位到稳定曲目 ID 的侧存
+;  阶段7：metadata.dat 槽位到稳定曲目 ID 的侧存
 ;
 ; metadata.dat 的 v2 固定布局与版本不变。metadata_ids_v1.dat 保存一份
 ; 可整体验证的旧文件槽位映射；加载时任何条目缺失、重复、越界、解析失败
@@ -13,11 +13,14 @@ META_IDS_FNV_OFFSET equ 0xCBF29CE484222325
 META_IDS_FNV_PRIME  equ 0x00000100000001B3
 
 global metadata_identity_build_path, metadata_identity_load
-global metadata_identity_save, metadata_identity_set_checksum
+global metadata_identity_save, metadata_identity_flush, metadata_identity_set_checksum
 global g_meta_identity_path, g_meta_identity_buf
 global g_meta_identity_load_status, g_meta_identity_save_status
 global g_meta_identity_save_blocked, g_meta_identity_records
 global g_meta_identity_targets, g_meta_identity_ids
+global g_meta_identity_save_dirty, g_meta_identity_save_candidate
+global g_meta_identity_save_pending_status, g_meta_identity_recovery_pending
+global g_meta_identity_recovery_barrier
 
 section .bss
 alignb 8
@@ -29,6 +32,14 @@ g_meta_identity_ids          resq MAX_TRACKS
 g_meta_identity_load_status  resd 1
 g_meta_identity_save_status  resd 1
 g_meta_identity_save_blocked resd 1
+; 普通保存仍只以旧 DAT 的提交结果为准。下列变量只跟踪“已提交快照的
+; 旁册尚未落地”：candidate=1 时 g_meta_identity_buf 是可原样重写的完整
+; 候选；内存状态不冒充跨进程持久 dirty 文件或跨文件事务日志。
+g_meta_identity_save_dirty     resd 1
+g_meta_identity_save_candidate resd 1
+g_meta_identity_save_pending_status resd 1
+g_meta_identity_recovery_pending    resd 1
+g_meta_identity_recovery_barrier    resd 1
 
 section .data
 s_meta_identity_magic:
@@ -103,9 +114,13 @@ metadata_identity_save:
     mov [rsp+0x80], rsi
     mov [rsp+0x88], rdi
     mov dword [rel g_meta_identity_save_status], META_IDS_SAVE_UNUSED
+    ; 新一轮普通保存会重新形成候选；旧候选不能借给新的主文件快照。
+    mov dword [rel g_meta_identity_save_candidate], 0
+    mov dword [rel g_meta_identity_recovery_pending], 0
     cmp dword [rel g_meta_identity_save_blocked], 0
     je .check_input
     mov dword [rel g_meta_identity_save_status], META_IDS_SAVE_BLOCKED
+    mov dword [rel g_meta_identity_save_dirty], 1
     jmp .return_zero
 .check_input:
     test rcx, rcx
@@ -177,6 +192,10 @@ metadata_identity_save:
     jmp .id_loop
 
 .ids_checked:
+    ; 冷启动只能证明旧 DAT 的字节，不能证明其旧槽仍属于当前槽序；
+    ; 无提示重建必须落不活动屏障。同进程失败候选则保留原先证明过的映射。
+    cmp dword [rel g_meta_identity_recovery_barrier], 0
+    jne .recovery_barrier
     call identity_runtime_get_generation
     test rax, rax
     jz .generation_barrier
@@ -193,6 +212,10 @@ metadata_identity_save:
     mov [rdi+META_IDS_HDR_COUNT], eax
     mov dword [rdi+META_IDS_HDR_FLAGS], META_IDS_FLAG_ACTIVE
     mov dword [rsp+0x78], META_IDS_SAVE_ACTIVE
+    jmp .write_sidecar
+
+.recovery_barrier:
+    mov dword [rsp+0x78], META_IDS_SAVE_NO_ID
     jmp .write_sidecar
 
 ; 以下各屏障均保留完整文件形状与当前旧 DAT 摘要，但明确不活动。
@@ -213,6 +236,8 @@ metadata_identity_save:
     mov dword [rsp+0x78], META_IDS_SAVE_DUPLICATE
 
 .write_sidecar:
+    mov eax, [rsp+0x78]
+    mov [rel g_meta_identity_save_pending_status], eax
     call metadata_identity_set_checksum
     call metadata_identity_build_path
     test eax, eax
@@ -223,6 +248,8 @@ metadata_identity_save:
     call write_file_atomic
     test eax, eax
     jz .io
+    mov dword [rel g_meta_identity_save_dirty], 0
+    mov dword [rel g_meta_identity_save_candidate], 0
     mov eax, [rsp+0x78]
     mov [rel g_meta_identity_save_status], eax
     cmp eax, META_IDS_SAVE_ACTIVE
@@ -231,15 +258,68 @@ metadata_identity_save:
     jmp .done
 .invalid:
     mov dword [rel g_meta_identity_save_status], META_IDS_SAVE_INVALID
+    mov dword [rel g_meta_identity_save_dirty], 1
     jmp .return_zero
 .io:
     mov dword [rel g_meta_identity_save_status], META_IDS_SAVE_IO
+    mov dword [rel g_meta_identity_save_dirty], 1
+    mov dword [rel g_meta_identity_save_candidate], 1
 .return_zero:
     xor eax, eax
 .done:
     mov rsi, [rsp+0x80]
     mov rdi, [rsp+0x88]
     add rsp, 0xa8
+    ret
+
+; 无提示重放候选侧存；不重写旧 DAT，也不读取当前可能尚未提交的内存修改。
+; 冷启动没有进程内候选时，按加载结果从已读取的旧 DAT 重建同摘要侧存。
+; EAX=1 表示无待办，或本轮已成功写入候选/重建像。
+metadata_identity_flush:
+    sub rsp, 0x38
+    cmp dword [rel g_meta_identity_save_dirty], 0
+    jne .retry
+    cmp dword [rel g_meta_identity_recovery_pending], 0
+    je .clean
+    mov dword [rel g_meta_identity_recovery_pending], 0
+    mov dword [rel g_meta_identity_recovery_barrier], 1
+    lea rcx, [rel g_meta_buf]
+    mov edx, META_TOTAL_BYTES
+    call metadata_identity_save
+    mov dword [rel g_meta_identity_recovery_barrier], 0
+    ; 不活动屏障也是完整提交，但 save 为保持旧接口仍只对 ACTIVE 返回 1。
+    cmp dword [rel g_meta_identity_save_dirty], 0
+    je .clean
+    xor eax, eax
+    jmp .done
+.retry:
+    cmp dword [rel g_meta_identity_save_candidate], 0
+    je .fail
+    call metadata_identity_build_path
+    test eax, eax
+    jz .io
+    lea rcx, [rel g_meta_identity_path]
+    lea rdx, [rel g_meta_identity_buf]
+    mov r8d, META_IDS_FILE_SIZE
+    call write_file_atomic
+    test eax, eax
+    jz .io
+    mov dword [rel g_meta_identity_save_dirty], 0
+    mov dword [rel g_meta_identity_save_candidate], 0
+    mov eax, [rel g_meta_identity_save_pending_status]
+    mov [rel g_meta_identity_save_status], eax
+    mov eax, 1
+    jmp .done
+.io:
+    mov dword [rel g_meta_identity_save_status], META_IDS_SAVE_IO
+    mov dword [rel g_meta_identity_save_dirty], 1
+.fail:
+    xor eax, eax
+    jmp .done
+.clean:
+    mov eax, 1
+.done:
+    add rsp, 0x38
     ret
 
 ; rcx=已解析到内存的旧 metadata 缓冲；edx=实际读取字节数；
@@ -255,6 +335,11 @@ metadata_identity_load:
     mov [rsp+0x88], rdi
     mov dword [rel g_meta_identity_load_status], META_IDS_LOAD_UNUSED
     mov dword [rel g_meta_identity_save_blocked], 0
+    ; 新一次加载代表新的进程内状态；旧候选不能越过重新加载继续重放。
+    mov dword [rel g_meta_identity_save_dirty], 0
+    mov dword [rel g_meta_identity_save_candidate], 0
+    mov dword [rel g_meta_identity_recovery_pending], 0
+    mov dword [rel g_meta_identity_recovery_barrier], 0
     call metadata_identity_build_path
     test eax, eax
     jz .path_failed
@@ -516,6 +601,31 @@ metadata_identity_load:
 .fallback:
     xor eax, eax
 .done:
+    ; 旧 DAT 完整时，缺册或仅关系失配可由派生侧存无提示重建；损坏、
+    ; 未来版、读失败和路径失败均退出自动重建，仍由 load_status 报告。
+    cmp dword [rsp+0x60], 0
+    je .status_done
+    mov edx, [rel g_meta_identity_load_status]
+    cmp edx, META_IDS_LOAD_ABSENT
+    je .recovery
+    cmp edx, META_IDS_LOAD_GENERATION
+    je .recovery
+    cmp edx, META_IDS_LOAD_DIGEST
+    je .recovery
+    cmp edx, META_IDS_LOAD_NO_ID
+    je .recovery
+    cmp edx, META_IDS_LOAD_DUPLICATE
+    je .recovery
+    cmp edx, META_IDS_LOAD_OUT_OF_RANGE
+    je .recovery
+    cmp edx, META_IDS_LOAD_UNRESOLVED
+    je .recovery
+    cmp edx, META_IDS_LOAD_COUNT
+    je .recovery
+    jmp .status_done
+.recovery:
+    mov dword [rel g_meta_identity_recovery_pending], 1
+.status_done:
     mov rsi, [rsp+0x80]
     mov rdi, [rsp+0x88]
     add rsp, 0xc8

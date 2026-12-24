@@ -1,4 +1,4 @@
-; 稳定ID侧存 阶段7：元数据稳定归属侧存 v1 的公开布局与状态码。
+;  阶段7：元数据稳定归属侧存 v1 的公开布局与状态码。
 ; 旧 metadata.dat 仍为 v2 / 16 + 256*2080 字节，本文件只描述独立侧存。
 
 %ifndef METADATA_IDENTITY_CONSTANTS_INC

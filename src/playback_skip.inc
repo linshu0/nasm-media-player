@@ -1,4 +1,4 @@
-; 播放失败跳过 playback-failure skip state machine.
+;  playback-failure skip state machine.
 ; Leaf-only module: it owns decision state and never opens audio, touches the
 ; filesystem, writes history, or creates UI.  Callers inject the candidate order
 ; and report the result of each real open/ChannelPlay attempt.
@@ -21,6 +21,7 @@ PLAYBACK_SKIP_STOP_SINGLE_REPEAT         equ 1
 PLAYBACK_SKIP_STOP_END_OF_SEQUENCE       equ 2
 PLAYBACK_SKIP_STOP_EXHAUSTED             equ 3
 PLAYBACK_SKIP_STOP_NO_CANDIDATES         equ 4
+PLAYBACK_SKIP_STOP_BACKEND_UNAVAILABLE   equ 5
 
 ; Stable per-track error codes.  Native BASS values are mapped into this small
 ; public set so callers/UI do not depend on a particular decoder build.
@@ -65,11 +66,13 @@ s_playback_skip_idle:
     dw 0x65E0,0x64AD,0x653E,0x5931,0x8D25,0x0000
 s_playback_skip_recovering:
     dw 0x64AD,0x653E,0x5931,0x8D25,0xFF0C,0x6B63,0x5728,0x5C1D,0x8BD5,0x4E0B,0x4E00,0x66F2,0x0000
+s_playback_skip_backend_unavailable:
+    dw 0x64AD,0x653E,0x7EC4,0x4EF6,0x4E0D,0x53EF,0x7528,0xFF0C,0x5DF2,0x505C,0x6B62,0x91CD,0x8BD5,0x0000
 
 section .text
 
 ; ecx = PLAYBACK_SKIP_FEEDBACK_*; retained with the current recovery cycle.
-playback_skip_skip_set_feedback:
+playback_skip_set_feedback:
     xor eax, eax
     test ecx, ecx
     jz .store
@@ -83,7 +86,7 @@ playback_skip_skip_set_feedback:
 ; decisions of an in-flight recovery.  Duplicate entries are retained: a failed
 ; track is de-duplicated by the visited bit, while the queue/order itself is
 ; never edited or compacted.
-playback_skip_skip_begin:
+playback_skip_begin:
     mov dword [rel g_playback_skip_cycle_active], 1
     mov [rel g_playback_skip_mode], ecx
     mov dword [rel g_playback_skip_cycle_attempts], 0
@@ -139,7 +142,7 @@ playback_skip_skip_begin:
 ; ecx=track, edx=PLAYBACK_SKIP_ERROR_*.  A candidate is visited at most once per cycle.
 ; The persistent per-track error and count still let a later explicit retry
 ; update diagnostics without adding history entries.
-playback_skip_skip_note_failure:
+playback_skip_note_failure:
     xor eax, eax
     cmp dword [rel g_playback_skip_cycle_active], 0
     je .done
@@ -169,7 +172,7 @@ playback_skip_skip_note_failure:
 ; Return the next unvisited candidate in the copied order.  Repeat-all wraps;
 ; no-repeat walks only to the physical end; repeat-one never leaves a failed
 ; track.  EAX=-1 means the cycle must stop and g_playback_skip_stop_reason is set.
-playback_skip_skip_choose_next:
+playback_skip_choose_next:
     cmp dword [rel g_playback_skip_cycle_active], 0
     je .inactive
     cmp dword [rel g_playback_skip_mode], PLAYBACK_SKIP_REPEAT_ONE
@@ -235,7 +238,7 @@ playback_skip_skip_choose_next:
 ; ecx=track whose real open+ChannelPlay succeeded.  Clearing the active cycle is
 ; deliberately separate from candidate selection so history can be written by
 ; the caller only after this success signal.
-playback_skip_skip_mark_success:
+playback_skip_mark_success:
     xor eax, eax
     cmp dword [rel g_playback_skip_cycle_active], 0
     je .done
@@ -246,6 +249,39 @@ playback_skip_skip_mark_success:
     mov dword [rel g_playback_skip_summary_status], PLAYBACK_SKIP_STATUS_SUCCESS
     mov eax, 1
 .done:
+    ret
+
+; ecx=current track.  The shared audio backend is unavailable, so choosing
+; another track cannot help.  Record only the current failure and terminate
+; the recovery cycle with a distinct reason/status instead of walking all
+; candidates.  The caller still owns the actual stream/timer rollback.
+playback_skip_abort_backend_unavailable:
+    cmp dword [rel g_playback_skip_cycle_active], 0
+    je .already_stopped
+    test ecx, ecx
+    js .mark_stopped
+    cmp ecx, PLAYBACK_SKIP_MAX_TRACKS
+    jae .mark_stopped
+    lea r8, [rel g_playback_skip_visited]
+    mov r9d, ecx
+    shr r9d, 5
+    mov r10d, ecx
+    and r10d, 31
+    bts dword [r8+r9*4], r10d
+    jc .mark_stopped
+    inc dword [rel g_playback_skip_cycle_attempts]
+    inc dword [rel g_playback_skip_cycle_failures]
+    mov [rel g_playback_skip_last_failed_track], ecx
+    mov dword [rel g_playback_skip_last_error], PLAYBACK_SKIP_ERROR_BACKEND
+    lea r8, [rel g_playback_skip_track_last_error]
+    mov dword [r8+rcx*4], PLAYBACK_SKIP_ERROR_BACKEND
+    lea r8, [rel g_playback_skip_track_fail_count]
+    inc dword [r8+rcx*4]
+.mark_stopped:
+    mov dword [rel g_playback_skip_cycle_active], 0
+    mov dword [rel g_playback_skip_stop_reason], PLAYBACK_SKIP_STOP_BACKEND_UNAVAILABLE
+    mov dword [rel g_playback_skip_summary_status], PLAYBACK_SKIP_STATUS_STOPPED
+.already_stopped:
     ret
 
 ; ecx=native BASS_ErrorGetCode, edx=0 open / 1 ChannelPlay.
@@ -279,7 +315,7 @@ playback_skip_error_from_bass:
 
 ; UI-facing label for the current bounded recovery result.  Returning text is
 ; side-effect free; callers decide where to render it and never open a modal.
-playback_skip_skip_status_text:
+playback_skip_status_text:
     cmp dword [rel g_playback_skip_summary_status], PLAYBACK_SKIP_STATUS_ACTIVE
     je .recovering
     cmp dword [rel g_playback_skip_summary_status], PLAYBACK_SKIP_STATUS_STOPPED
@@ -294,6 +330,8 @@ playback_skip_skip_status_text:
     lea rax, [rel s_playback_skip_manual_recovered]
     ret
 .stopped:
+    cmp dword [rel g_playback_skip_stop_reason], PLAYBACK_SKIP_STOP_BACKEND_UNAVAILABLE
+    je .backend_unavailable_text
     cmp dword [rel g_playback_skip_cycle_failures], 0
     je .idle
     cmp dword [rel g_playback_skip_feedback_kind], PLAYBACK_SKIP_FEEDBACK_MANUAL
@@ -305,6 +343,9 @@ playback_skip_skip_status_text:
     ret
 .idle:
     lea rax, [rel s_playback_skip_idle]
+    ret
+.backend_unavailable_text:
+    lea rax, [rel s_playback_skip_backend_unavailable]
     ret
 .recovering:
     lea rax, [rel s_playback_skip_recovering]

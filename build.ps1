@@ -1,4 +1,8 @@
-﻿$ErrorActionPreference = 'Stop'
+﻿param(
+    [switch]$EnableDebugDump
+)
+
+$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $imports = Join-Path $root 'build\imports'
 
@@ -47,6 +51,12 @@ if (-not (Test-Path -LiteralPath (Join-Path $imports 'kernel32.lib'))) {
 New-Item -ItemType Directory -Force -Path (Join-Path $root 'build'), (Join-Path $root 'dist') | Out-Null
 
 $nasmArgs = @('-f', 'win64', '-g', '-F', 'cv8', '-I', (Join-Path $root 'src'), '-o', (Join-Path $root 'build\mediaplayer.obj'), '-l', (Join-Path $root 'build\mediaplayer.lst'), (Join-Path $root 'src\mediaplayer.asm'))
+if ($EnableDebugDump) {
+    Write-Host 'BUILD CONFIG: hidden state dump enabled (development)'
+} else {
+    $nasmArgs += '-DRELEASE_BUILD=1'
+    Write-Host 'BUILD CONFIG: production (RELEASE_BUILD=1, hidden state dump disabled)'
+}
 & $nasm @nasmArgs
 if ($LASTEXITCODE -ne 0) { throw 'NASM 汇编失败' }
 

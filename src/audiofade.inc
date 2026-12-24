@@ -27,8 +27,7 @@ fade_toggle:
     je .reset
     cmp dword [rel g_bass_stream], 0
     je .reset
-    mov ecx, [rel g_bass_stream]
-    call [rel g_pBASS_ChannelPause]
+    call bass_pause_stream
 .reset:
     call fade_reset
     mov ecx, [rel g_bass_stream]
@@ -105,10 +104,7 @@ fade_start_out:
 .pause_now:
     mov dword [rel g_fade_pause_pending], 0
     mov dword [rel g_fade_active], 0
-    mov ecx, [rel g_bass_stream]
-    test ecx, ecx
-    jz .done
-    call [rel g_pBASS_ChannelPause]
+    call bass_pause_stream
 .done:
     call timer_sync
     add rsp, 0x28
@@ -144,10 +140,7 @@ on_fade_tick:
     jne .finish
     cmp dword [rel g_fade_pause_pending], 0
     je .finish
-    mov ecx, [rel g_bass_stream]
-    test ecx, ecx
-    jz .clear_pending
-    call [rel g_pBASS_ChannelPause]
+    call bass_pause_stream
 .clear_pending:
     mov dword [rel g_fade_pause_pending], 0
 .finish:

@@ -1,18 +1,22 @@
 ; ============================================================
-; 开发期状态导出：仅由隐藏 WM_COMMAND 0x1F00 触发
+; 开发期状态导出：仅由隐藏 WM_COMMAND 0x1F00 触发。
+; 默认生产构建定义 RELEASE_BUILD，不编译状态文件缓冲或导出函数。
 ; ============================================================
 section .bss
-g_state_path resb MEDIA_PATH_CAPACITY_CHARS*2
-g_state_buf resb 2560
 g_dbg_last_hotkey resd 1
 g_dbg_hotkey_count resd 1
 g_dbg_last_appcommand resd 1
 g_dbg_appcommand_count resd 1
 g_dbg_last_media_cmd resd 1
 g_dbg_media_cmd_count resd 1
+%ifndef RELEASE_BUILD
+g_state_path resb MEDIA_PATH_CAPACITY_CHARS*2
+g_state_buf resb 2560
+%endif
 
 section .text
 
+%ifndef RELEASE_BUILD
 debug_dump_state:
     sub rsp, 0x68
     lea rdx, [rel g_state_buf]
@@ -26,7 +30,7 @@ debug_dump_state:
     mov [rdx+16], eax
     mov eax, [rel g_selected]
     mov [rdx+20], eax
-    mov eax, [rel g_playing]
+    call playback_state_read
     mov [rdx+24], eax
     mov eax, [rel g_pos_tenths]
     mov [rdx+28], eax
@@ -167,12 +171,8 @@ debug_dump_state:
     call batch_count_selected
     lea rdx, [rel g_state_buf]
     mov [rdx+428], eax
-    call cover_prepare_current
-    mov r8d, 0
-    test rax, rax
-    setnz r8b
-    lea rdx, [rel g_state_buf]
-    mov [rdx+440], r8d
+    ; 文件导出不再准备封面或启动 GDI；保留读取方需要的字段位置。
+    mov dword [rdx+440], 0
     mov ecx, FILE_STATE_MISSING
     call file_state_count_state
     lea rdx, [rel g_state_buf]
@@ -181,7 +181,7 @@ debug_dump_state:
     call file_state_count_state
     lea rdx, [rel g_state_buf]
     mov [rdx+448], eax
-    ; 导入进度 synchronous import-task snapshot (hidden diagnostic export only).
+    ;  synchronous import-task snapshot (hidden diagnostic export only).
     mov eax, [rel g_import_task_scanned]
     mov [rdx+452], eax
     mov eax, [rel g_import_task_imported]
@@ -252,7 +252,7 @@ debug_dump_state:
     jz .done
     lea rcx, [rel g_state_path]
     mov edx, 0x40000000
-    xor r8d, r8d
+    mov r8d, 1                          ; FILE_SHARE_READ
     xor r9d, r9d
     mov qword [rsp+0x20], 2
     mov qword [rsp+0x28], 0x80
@@ -278,3 +278,4 @@ debug_dump_state:
 .done:
     add rsp, 0x68
     ret
+%endif

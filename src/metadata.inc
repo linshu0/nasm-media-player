@@ -1,7 +1,7 @@
 ; ============================================================
 ; 音乐信息/自定义封面覆盖层（不改写音频文件）
 ; metadata.dat: 16 字节头 + MAX_TRACKS 条记录
-; 每条记录 4 个 UTF-16 字段：标题/艺术家/专辑/封面路径
+; 每条记录 4 个 UT 字段：标题/艺术家/专辑/封面路径
 ; ============================================================
 META_HEADER_BYTES   equ 16
 META_FIELD_BYTES    equ 520
@@ -13,7 +13,7 @@ META_OFF_COVER      equ 1560
 META_RECORD_BYTES   equ 2080
 META_TOTAL_BYTES    equ META_HEADER_BYTES + MAX_TRACKS*META_RECORD_BYTES
 
-; 稳定ID侧存 阶段7：独立侧存的常量与实现。旧 metadata.dat v2 布局不变。
+;  阶段7：独立侧存的常量与实现。旧 metadata.dat v2 布局不变。
 %include "metadata_identity_constants.inc"
 %include "metadata_identity.inc"
 
@@ -29,6 +29,8 @@ meta_orig_arrays:
     dq g_meta_orig_title, g_meta_orig_artist, g_meta_orig_album
 
 section .text
+
+global metadata_save_no_notify
 
 metadata_build_path:
     sub rsp, 0x28
@@ -185,12 +187,12 @@ metadata_load:
     je .check_v2
     jmp .invalid
 .check_v1:
-    ; 修复 帧长度校验：v1 必须覆盖 16 + 44×2080 字节
+    ; 修复 ：v1 必须覆盖 16 + 44×2080 字节
     cmp dword [rsp+0x48], META_HEADER_BYTES + LEGACY_MAX_TRACKS*META_RECORD_BYTES
     jb .invalid
     jmp .migrate_v1
 .check_v2:
-    ; 修复 帧长度校验：v2 必须覆盖 16 + 256×2080 字节
+    ; 修复 ：v2 必须覆盖 16 + 256×2080 字节
     cmp dword [rsp+0x48], META_TOTAL_BYTES
     jb .invalid
     mov dword [rsp+0x60], 1
@@ -285,6 +287,24 @@ metadata_load:
     ret
 
 metadata_save:
+    sub rsp, 0x28
+    call metadata_save_core
+    test eax, eax
+    jnz .done
+    call notify_save_failure
+    xor eax, eax
+.done:
+    add rsp, 0x28
+    ret
+
+;   事务入口：旧 DAT 和稳定归属侧存的成功状态都由调用者分别核对。
+metadata_save_no_notify:
+    sub rsp, 0x28
+    call metadata_save_core
+    add rsp, 0x28
+    ret
+
+metadata_save_core:
     sub rsp, 0x68
     lea rax, [rel g_meta_buf]
     mov dword [rax], 0x4154454D
@@ -309,13 +329,13 @@ metadata_save:
     mov eax, [rsp+0x20]
     jmp .saved
 .save_failed:
-    call notify_save_failure
+    xor eax, eax
 .saved:
     add rsp, 0x68
     ret
 
 ; 清空导入曲目槽位（TRACK_COUNT..MAX_TRACKS-1）的元数据记录并持久化
-; 修复 清槽隔离：清空媒体库后不残留旧标题/艺术家/专辑/封面路径与原指针缓存
+; 修复 R1/：清空媒体库后不残留旧标题/艺术家/专辑/封面路径与原指针缓存
 metadata_clear_imported:
     push rdi
     sub rsp, 0x30

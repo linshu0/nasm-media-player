@@ -1,4 +1,4 @@
-; 播放失败跳过 production glue.  The decision rules remain in playback_skip.inc; this
+;  production glue.  The decision rules remain in playback_skip.inc; this
 ; file only snapshots the order that the existing Next command would follow and
 ; applies selected track IDs back to the player.
 
@@ -85,19 +85,19 @@ playback_skip_integration_prepare:
 .snapshot_ready:
     mov [rsp+0x24], r9d
     mov ecx, [rsp+0x20]
-    call playback_skip_skip_set_feedback
+    call playback_skip_set_feedback
     mov ecx, [rel g_repeat_mode]
     mov edx, [rel g_current]
     lea r8, [rel g_playback_skip_candidate_stage]
     mov r9d, [rsp+0x24]
-    call playback_skip_skip_begin
+    call playback_skip_begin
     add rsp, 0x48
     ret
 
 ; ecx=PLAYBACK_SKIP_ERROR_*, edx=PLAYBACK_SKIP_FEEDBACK_*.  Record the already rolled-back failure,
 ; choose one unvisited successor, and continue through the normal production
-; attempt loop.  A stopped recovery leaves g_playing=0 and the existing Timer
-; owner sees no playback work to schedule.
+; attempt loop.  A stopped recovery clears the playback contract intent and the
+; existing Timer owner sees no playback work to schedule.
 playback_skip_integration_recover:
     sub rsp, 0x38
     mov [rsp+0x20], ecx
@@ -106,18 +106,20 @@ playback_skip_integration_recover:
     call playback_skip_integration_prepare
     mov ecx, [rel g_current]
     mov edx, [rsp+0x20]
-    call playback_skip_skip_note_failure
-    call playback_skip_skip_choose_next
+    call playback_skip_note_failure
+    call playback_skip_choose_next
     test eax, eax
     js .stopped
     mov [rel g_current], eax
     mov [rel g_selected], eax
     mov dword [rel g_pos_tenths], 0
-    mov dword [rel g_playing], 1
+    mov ecx, PLAYBACK_INTENT_PLAY
+    call playback_state_set_intent
     call bass_start_current_cycle
     jmp .done
 .stopped:
-    mov dword [rel g_playing], 0
+    xor ecx, ecx
+    call playback_state_set_intent
     xor eax, eax
 .done:
     add rsp, 0x38

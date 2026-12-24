@@ -1,16 +1,17 @@
 ; ============================================================
-; 歌单导入导出 M3U/M3U8 接入层（无弹窗核心 API + 歌单菜单入口）
+;  M3U/M3U8 接入层（无弹窗核心 API + 歌单菜单入口）
 ;
-; m3u_playlist_import(ecx=歌单槽, rdx=UTF-16 M3U 路径) -> M3U_PLAYLIST_*
-; m3u_playlist_export(ecx=歌单槽, rdx=UTF-16 目标路径) -> M3U_PLAYLIST_*
-; m3u_playlist_import_selected(rcx=UTF-16 M3U 路径)
-; m3u_playlist_export_selected(rcx=UTF-16 目标路径)
+; m3u_playlist_import(ecx=歌单槽, rdx=UT M3U 路径) -> M3U_PLAYLIST_*
+; m3u_playlist_export(ecx=歌单槽, rdx=UT 目标路径) -> M3U_PLAYLIST_*
+; m3u_playlist_import_selected(rcx=UT M3U 路径)
+; m3u_playlist_export_selected(rcx=UT 目标路径)
 ;
 ; 导入只向已有歌单追加。先解析并验证全部条目：媒体必须真实存在且已经属于
 ; 现有媒体库；用现有 find_track_by_path（路径或 FileId）复用原槽，不新增曲库
 ; 或稳定身份。重复槽在整个目标歌单中去重，任何缺失/未知条目都整单拒绝。
 ; 候选超过 64 首也整单拒绝，绝不截断。提交使用 playlists_flush 原子写，失败
 ; 恢复原内存歌单。导出只读歌单，先完整序列化，再原子替换指定目标。
+; 主歌单写成功后，稳定 ID 侧存失败返回独立警告，不撤销已保存的主文件。
 ;
 ; 无窗口调用者只调用上述 API，绝不触发 MessageBox。菜单包装器在独立函数中。
 ; ============================================================
@@ -30,6 +31,7 @@
 %define M3U_PLAYLIST_ERR_EMPTY         12
 %define M3U_PLAYLIST_ERR_SERIALIZE     13
 %define M3U_PLAYLIST_ERR_WRITE         14
+%define M3U_PLAYLIST_WARN_IDENTITY_SAVE 15
 
 %define M3U_PLAYLIST_INPUT_MAX 1048576
 %define M3U_PLAYLIST_DOC_BYTES 2097152
@@ -38,6 +40,7 @@
 global m3u_playlist_import, m3u_playlist_export
 global m3u_playlist_import_selected, m3u_playlist_export_selected
 global m3u_playlist_ui_import_ctx, m3u_playlist_ui_export_ctx
+global m3u_playlist_ui_import_selected, m3u_playlist_ui_export_selected
 global g_m3u_playlist_last_status, g_m3u_playlist_last_core_status
 global g_m3u_playlist_added, g_m3u_playlist_duplicates
 global g_m3u_playlist_missing, g_m3u_playlist_untracked
@@ -94,8 +97,6 @@ s_m3u_save_title:
     dw 'E','x','p','o','r','t',' ','M','3','U','8',0
 s_m3u_default_ext:
     dw 'm','3','u','8',0
-s_m3u_default_name:
-    dw 'p','l','a','y','l','i','s','t','.','m','3','u','8',0
 s_m3u_menu_import:
     dw 0x5BFC,0x5165,0x0020,'M','3','U','/','M','3','U','8',0x0020,0x5230,0x6B64,0x6B4C,0x5355,0
 s_m3u_menu_export:
@@ -124,11 +125,13 @@ s_m3u_err_write:
     dw 0x5199,0x5165,0x5931,0x8D25,0xFF0C,0x539F,0x6587,0x4EF6,0x548C,0x5DF2,0x6709,0x6570,0x636E,0x672A,0x6539,0x53D8,0x3002,0
 s_m3u_err_generic:
     dw 0x64CD,0x4F5C,0x5931,0x8D25,0xFF0C,0x539F,0x6570,0x636E,0x672A,0x6539,0x53D8,0x3002,0
+s_m3u_warn_identity_save:
+    dw 0x6B4C,0x5355,0x5DF2,0x5BFC,0x5165,0x5E76,0x4FDD,0x5B58,0xFF0C,0x4F46,0x7A33,0x5B9A,'I','D',0x4FA7,0x5B58,0x5199,0x5165,0x5931,0x8D25,0xFF1B,0x91CD,0x542F,0x540E,0x53EF,0x80FD,0x6309,0x65E7,0x987A,0x5E8F,0x56DE,0x9000,0xFF0C,0x8BF7,0x7A0D,0x540E,0x91CD,0x8BD5,0x4FDD,0x5B58,0x3002,0
 
 section .text
 
 ; 单次 GetFullPathNameW；只用于调用者明确给出的 M3U/导出路径。
-; rcx=输入 UTF-16 路径, rdx=520 字符目标；eax=1 成功。
+; rcx=输入 UT 路径, rdx=520 字符目标；eax=1 成功。
 m3u_canonicalize_explicit:
     sub rsp, 0x28
     mov [rsp+0x20], rdx
@@ -213,7 +216,7 @@ m3u_path_has_m3u_extension:
     add rsp, 0x28
     ret
 
-; 从 core 的未终止 UTF-16LE 区间复制到有界、带 NUL 的临时路径。
+; 从 core 的未终止 UTLE 区间复制到有界、带 NUL 的临时路径。
 ; rcx=目标, edx=字符容量, r8=源, r9d=字节数；eax=1 成功。
 m3u_copy_range:
     push rdi
@@ -427,7 +430,7 @@ m3u_existing_media_file:
     add rsp, 0x28
     ret
 
-; 把以 NUL 结尾的 UTF-16 字串追加到 g_m3u_doc 数据区（不写终止符）。
+; 把以 NUL 结尾的 UT 字串追加到 g_m3u_doc 数据区（不写终止符）。
 ; rcx=字串, edx=允许的最大字节数；eax=0 成功，r8d=offset，r9d=bytes。
 m3u_doc_append_wstr:
     push rbx
@@ -480,7 +483,7 @@ m3u_doc_append_wstr:
     pop rbx
     ret
 
-; ecx=无符号 32 位数，rdx=至少 24 字节目标；写 UTF-16 十进制与 NUL。
+; ecx=无符号 32 位数，rdx=至少 24 字节目标；写 UT 十进制与 NUL。
 m3u_format_uint32:
     mov r8, rdx
     lea r9, [r8+24]
@@ -566,16 +569,19 @@ m3u_playlist_import:
     mov rbx, rax
     cmp rax, -1
     je .io_error
+    ; [rsp+0x40] 是空闲的 8 字节本地槽。完整检查 64 位长度；负数会因无符号
+    ; 比较落在超限分支，只有 [1,M3U_PLAYLIST_INPUT_MAX] 才可转换为读取长度。
     mov rcx, rbx
-    xor edx, edx
-    call [__imp_GetFileSize]
-    cmp eax, -1
-    je .close_io
-    mov [rsp+0x78], eax
+    lea rdx, [rsp+0x40]
+    call [__imp_GetFileSizeEx]
     test eax, eax
+    jz .close_io
+    mov rax, [rsp+0x40]
+    test rax, rax
     jz .close_empty
-    cmp eax, M3U_PLAYLIST_INPUT_MAX
+    cmp rax, M3U_PLAYLIST_INPUT_MAX
     ja .close_large
+    mov [rsp+0x78], eax
     mov rcx, rbx
     lea rdx, [rel g_m3u_input_buf]
     mov r8d, eax
@@ -729,6 +735,15 @@ m3u_playlist_import:
     lea rcx, [rel g_playlists_buf]
     mov edx, [rel g_playlists_save_bytes]
     call playlist_identity_save
+    test eax, eax
+    jnz .identity_saved
+    ; 主歌单已提交，侧存失败不回滚、不取消身份变更；保持 dirty 供后续重试。
+    mov dword [rel g_playlist_identity_dirty], 1
+    mov dword [rsp+0x68], M3U_PLAYLIST_WARN_IDENTITY_SAVE
+    jmp .refresh_playlist
+.identity_saved:
+    mov dword [rsp+0x68], M3U_PLAYLIST_OK
+.refresh_playlist:
     mov eax, r12d
     add eax, VIEW_USER_BASE
     cmp eax, [rel g_view]
@@ -737,6 +752,8 @@ m3u_playlist_import:
     call layout_update
 .just_redraw:
     call invalidate_window
+    mov eax, [rsp+0x68]
+    jmp .return
 .success:
     xor eax, eax
     jmp .return
@@ -1032,7 +1049,7 @@ m3u_playlist_ui_import_ctx:
     rep stosq
     lea rdi, [rel g_m3u_ofn]
     xor eax, eax
-    mov ecx, 152/8
+    mov ecx, DIALOG_OFN_BYTES/8
     rep stosq
     mov dword [rel g_m3u_ofn+0], 152
     mov rax, [rel g_hwnd]
@@ -1041,12 +1058,14 @@ m3u_playlist_ui_import_ctx:
     mov [rel g_m3u_ofn+16], rax
     lea rax, [rel s_m3u_filter]
     mov [rel g_m3u_ofn+24], rax
+    lea rax, [rel g_app_data_dir]
+    mov [rel g_m3u_ofn+DIALOG_OFN_INITIAL_DIR], rax
     lea rax, [rel g_m3u_dialog_path]
-    mov [rel g_m3u_ofn+48], rax
-    mov dword [rel g_m3u_ofn+56], MEDIA_PATH_CAPACITY_CHARS
+    mov [rel g_m3u_ofn+DIALOG_OFN_FILE], rax
+    mov dword [rel g_m3u_ofn+DIALOG_OFN_MAX_FILE], MEDIA_PATH_CAPACITY_CHARS
     lea rax, [rel s_m3u_open_title]
-    mov [rel g_m3u_ofn+88], rax
-    mov dword [rel g_m3u_ofn+96], 0x0008180C
+    mov [rel g_m3u_ofn+DIALOG_OFN_TITLE], rax
+    mov dword [rel g_m3u_ofn+DIALOG_OFN_FLAGS], 0x0008180C
     lea rcx, [rel g_m3u_ofn]
     call [__imp_GetOpenFileNameW]
     test eax, eax
@@ -1068,6 +1087,27 @@ m3u_playlist_ui_import_ctx:
     pop rdi
     ret
 
+; Menu-level wrappers for the File menu: use the currently selected user
+; playlist view instead of relying on a prior sidebar right-click context.
+m3u_playlist_ui_import_selected:
+    sub rsp, 0x28
+    mov eax, [rel g_view]
+    sub eax, VIEW_USER_BASE
+    js .bad_playlist
+    cmp eax, [rel g_user_playlist_count]
+    jae .bad_playlist
+    cmp eax, MAX_USER_PLAYLISTS
+    jae .bad_playlist
+    mov [rel g_ctx_playlist], eax
+    call m3u_playlist_ui_import_ctx
+    jmp .done
+.bad_playlist:
+    mov ecx, M3U_PLAYLIST_ERR_PLAYLIST
+    call m3u_playlist_ui_show_import
+.done:
+    add rsp, 0x28
+    ret
+
 m3u_playlist_ui_export_ctx:
     push rdi
     sub rsp, 0x20
@@ -1083,7 +1123,7 @@ m3u_playlist_ui_export_ctx:
     rep stosq
     lea rdi, [rel g_m3u_ofn]
     xor eax, eax
-    mov ecx, 152/8
+    mov ecx, DIALOG_OFN_BYTES/8
     rep stosq
     mov dword [rel g_m3u_ofn+0], 152
     mov rax, [rel g_hwnd]
@@ -1092,17 +1132,22 @@ m3u_playlist_ui_export_ctx:
     mov [rel g_m3u_ofn+16], rax
     lea rax, [rel s_m3u_filter]
     mov [rel g_m3u_ofn+24], rax
+    lea rax, [rel g_app_data_dir]
+    mov [rel g_m3u_ofn+DIALOG_OFN_INITIAL_DIR], rax
     lea rax, [rel g_m3u_dialog_path]
-    mov [rel g_m3u_ofn+48], rax
-    mov dword [rel g_m3u_ofn+56], MEDIA_PATH_CAPACITY_CHARS
+    mov [rel g_m3u_ofn+DIALOG_OFN_FILE], rax
+    mov dword [rel g_m3u_ofn+DIALOG_OFN_MAX_FILE], MEDIA_PATH_CAPACITY_CHARS
     lea rax, [rel s_m3u_save_title]
-    mov [rel g_m3u_ofn+88], rax
-    mov dword [rel g_m3u_ofn+96], 0x0008080A
+    mov [rel g_m3u_ofn+DIALOG_OFN_TITLE], rax
+    mov dword [rel g_m3u_ofn+DIALOG_OFN_FLAGS], 0x0008080A
     lea rax, [rel s_m3u_default_ext]
-    mov [rel g_m3u_ofn+104], rax
-    lea rcx, [rel g_m3u_dialog_path]
-    lea rdx, [rel s_m3u_default_name]
-    call path_copy
+    mov [rel g_m3u_ofn+DIALOG_OFN_DEFAULT_EXT], rax
+    mov eax, [rel g_ctx_playlist]
+    shl eax, 7                           ; 每条歌单名槽 128 字节
+    lea rcx, [rel g_user_playlist_names]
+    add rcx, rax
+    lea rdx, [rel g_m3u_dialog_path]
+    call dialog_defaults_m3u_save_name
     test eax, eax
     jz .bad_path
     lea rcx, [rel g_m3u_ofn]
@@ -1130,12 +1175,38 @@ m3u_playlist_ui_export_ctx:
     pop rdi
     ret
 
+; Global File-menu wrappers: import/export the currently selected user playlist.
+; They reuse the same dialogs as the sidebar right-click path and show the
+; existing "select a user playlist" diagnostic when the current view is not one.
+m3u_playlist_ui_export_selected:
+    sub rsp, 0x28
+    mov eax, [rel g_view]
+    sub eax, VIEW_USER_BASE
+    js .bad_playlist
+    cmp eax, [rel g_user_playlist_count]
+    jae .bad_playlist
+    cmp eax, MAX_USER_PLAYLISTS
+    jae .bad_playlist
+    mov [rel g_ctx_playlist], eax
+    call m3u_playlist_ui_export_ctx
+    jmp .done
+.bad_playlist:
+    mov ecx, M3U_PLAYLIST_ERR_PLAYLIST
+    call m3u_playlist_ui_show_export
+.done:
+    add rsp, 0x28
+    ret
+
 ; ecx=核心 API 返回码；在菜单线程中格式化成功或明确失败原因。
 m3u_playlist_ui_show_import:
     sub rsp, 0x38
     mov [rsp+0x28], ecx
     test ecx, ecx
-    jnz .error
+    jz .success
+    cmp ecx, M3U_PLAYLIST_WARN_IDENTITY_SAVE
+    je .identity_warning
+    jmp .error
+.success:
     lea rcx, [rel g_m3u_message]
     lea rdx, [rel s_m3u_import_ok]
     mov r8d, [rel g_m3u_playlist_added]
@@ -1186,6 +1257,9 @@ m3u_playlist_ui_show_import:
     jmp .show
 .bad_arg:
     lea rdx, [rel s_m3u_err_bad_arg]
+    jmp .show
+.identity_warning:
+    lea rdx, [rel s_m3u_warn_identity_save]
 .show:
     xor ecx, ecx
     lea r8, [rel s_app_name]

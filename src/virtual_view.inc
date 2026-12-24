@@ -1,7 +1,7 @@
 bits 64
 default rel
 
-; 虚拟视图 virtual-view arithmetic model.
+;  virtual-view arithmetic model.
 ;
 ; This module is deliberately independent from the production list buffers.
 ; All inputs are uint32 dwords and every calculation is widened to 64 bits,

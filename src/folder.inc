@@ -5,6 +5,7 @@ section .bss
 g_folder_display resb MEDIA_PATH_CAPACITY_CHARS*2
 g_folder_path    resb MEDIA_PATH_CAPACITY_CHARS*2
 g_folder_depth   resd 1
+g_folder_full_stop resd 1
 
 FOLDER_MAX_DEPTH equ 32
 
@@ -60,6 +61,8 @@ folder_import_recursive:
     call import_task_should_cancel
     test eax, eax
     jnz .cancel_before_depth
+    cmp dword [rel g_folder_full_stop], 0
+    jne .cancel_before_depth
     inc dword [rel g_folder_depth]
     cmp dword [rel g_folder_depth], FOLDER_MAX_DEPTH
     jle .depth_ok
@@ -89,9 +92,8 @@ folder_import_recursive:
     call import_task_should_cancel
     test eax, eax
     jnz .full_stop
-    ; 修复 导入容量：曲目容量已满时立即停止整个目录树遍历
-    cmp dword [rel g_track_count], MAX_TRACKS
-    jge .full_stop
+    cmp dword [rel g_folder_full_stop], 0
+    jne .full_stop
     lea r8, [rsp+0x460+44]
     cmp word [r8], '.'
     jne .not_dot
@@ -121,8 +123,21 @@ folder_import_recursive:
     call audio_format_label
     test rax, rax
     jz .next
+    ; 仍在一个音频候选边界停止；该候选由统一结果码记为“曲库满”，
+    ; 不把目录项或非音频文件误计为导入失败。
+    cmp dword [rel g_track_count], MAX_TRACKS
+    jge .full_file
     lea rcx, [rsp+0x40]
     call import_batch_audio_path
+    jmp .next
+.full_file:
+    lea rcx, [rsp+0x40]
+    call import_batch_audio_path
+    call import_result_last
+    cmp eax, IMPORT_RESULT_LIBRARY_FULL
+    jne .next
+    mov dword [rel g_folder_full_stop], 1
+    jmp .full_stop
 .next:
     mov rcx, [rsp+0x28]
     lea rdx, [rsp+0x460]
@@ -151,7 +166,9 @@ folder_import_start:
     mov eax, [rel g_track_count]
     mov [rsp+0x28], eax
     mov dword [rel g_folder_depth], 0
+    mov dword [rel g_folder_full_stop], 0
     call import_task_reset
+    call import_result_reset_batch
     call import_progress_ui_begin
     mov dword [rel g_import_silent], 1
     mov rcx, [rsp+0x20]
@@ -168,7 +185,7 @@ open_folder_dialog:
     mov edx, 2
     call [__imp_CoInitializeEx]
     mov [rsp+0x60], eax
-    ; 修复 边界校验：HRESULT < 0（如 RPC_E_CHANGED_MODE）时不得继续调用 Shell API
+    ; 修复 ：HRESULT < 0（如 RPC_E_CHANGED_MODE）时不得继续调用 Shell API
     test eax, eax
     js .done
     mov rax, [rel g_hwnd]

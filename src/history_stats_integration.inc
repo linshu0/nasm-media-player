@@ -1,4 +1,4 @@
-; Thin 播放统计 production glue. All statistics and persistence decisions stay in
+; Thin  production glue. All statistics and persistence decisions stay in
 ; history_stats.inc/history_stats_store.inc; this file supplies application
 ; paths, stable IDs, monotonic time and playback lifecycle calls.
 
@@ -64,7 +64,7 @@ history_stats_integration_init:
     add rsp, 0x28
     ret
 
-; Stable 稳定ID侧存 identity when available. A high-bit slot token is a
+; Stable  identity when available. A high-bit slot token is a
 ; deterministic fallback for legacy/unassigned rows and cannot collide with the
 ; positive identity book IDs.
 history_stats_integration_current_track_id:
@@ -103,6 +103,9 @@ history_stats_integration_current_track_id:
 ; for the same active ID as resume and starts a fresh token after finish/stop.
 history_stats_integration_begin_current:
     sub rsp, 0x48
+    call playback_state_read
+    test eax, eax
+    jz .fail
     call history_stats_integration_current_track_id
     test rax, rax
     jz .fail
@@ -124,10 +127,12 @@ history_stats_integration_begin_current:
     add rsp, 0x48
     ret
 
-; ecx=logical playing state after the real BASS operation succeeded.
+; The compatibility argument is retained for callers and tests.  Statistics
+; always take the value from the shared contract after a real BASS transition.
 history_stats_integration_playing_changed:
     sub rsp, 0x38
-    mov [rsp+0x20], ecx
+    call playback_state_read
+    mov [rsp+0x20], eax
     call [rel __imp_GetTickCount64]
     mov rdx, rax
     mov ecx, [rsp+0x20]
@@ -137,9 +142,13 @@ history_stats_integration_playing_changed:
 
 history_stats_integration_tick:
     sub rsp, 0x28
+    call playback_state_read
+    test eax, eax
+    jz .done
     call [rel __imp_GetTickCount64]
     mov rcx, rax
     call history_stats_store_tick
+.done:
     add rsp, 0x28
     ret
 
@@ -165,4 +174,3 @@ history_stats_integration_shutdown:
     call history_stats_store_save
     add rsp, 0x28
     ret
-

@@ -53,7 +53,7 @@ tag_key_match:
 ; ecx=代码页, rdx=源, r8d=源字节数, r9=目标, r10d=目标 WCHAR 容量。
 ; r10 是 Win64 调用者可破坏寄存器，这里用作项目内部第五个参数，所有调用点
 ; 均在 tags.inc 内；Windows API 仍按标准四参数 ABI 调用。容量含末尾 NUL。
-; UTF-8 使用 MB_ERR_INVALID_CHARS 严格校验；CP_ACP/Latin-1 保持 Windows
+; UT 使用 MB_ERR_INVALID_CHARS 严格校验；CP_ACP/Latin-1 保持 Windows
 ; 自身映射约定。返回值见 TAG_CONVERT_*；截断时只保留完整字符并总是终止。
 tag_mb_to_wide_common:
     sub rsp, 0x88
@@ -152,7 +152,7 @@ tag_mb_to_wide_common:
     jmp .prefix_search
 .prefix_found:
     ; DBCS 下尾随前导字节可能被宽松代码页映射；按代码页逐字节确认 DBCS
-    ; 边界，避免截断在多字节字符中间。UTF-8 已在上面严格验证前缀。
+    ; 边界，避免截断在多字节字符中间。UT 已在上面严格验证前缀。
     cmp dword [rsp+0x58], CP_UTF8
     je .prefix_ready
     mov dword [rsp+0x74], 0
@@ -278,7 +278,7 @@ tag_mb_to_wide:
 tag_mb_to_wide_len:
     jmp tag_mb_to_wide_common
 
-; ecx=UTF-16 源, edx=字节数, r8=目标, r9d=编码（1=LE,2=BE）,
+; ecx=UT 源, edx=字节数, r8=目标, r9d=编码（1=LE,2=BE）,
 ; r10d=目标 WCHAR 容量（含 NUL）。返回 TAG_CONVERT_*。
 ; 校验 BOM、奇数字节、嵌入 NUL 与代理项配对；截断不拆开代理对。
 tag_utf16_to_wide:
@@ -587,7 +587,7 @@ tag_parse_id3v1:
     add rsp, 0x38
     ret
 
-; rcx=UTF-8 key=value 列表, rdx=曲目记录, r8d=代码页
+; rcx=UT key=value 列表, rdx=曲目记录, r8d=代码页
 tag_parse_list:
     sub rsp, 0x48
     mov [rsp+0x20], rcx
@@ -678,7 +678,7 @@ tag_parse_list:
     call tag_mb_to_wide
     cmp eax, TAG_CONVERT_OK
     je .next_value
-    cmp eax, TAG_CONVERT_TRUNCATED   ; 显示标签接受完整 UTF-16 前缀和终止符
+    cmp eax, TAG_CONVERT_TRUNCATED   ; 显示标签接受完整 UT 前缀和终止符
     je .next_value                  ; 空值/编码错误已清空字段，继续解析
     jmp .next_value
 .no_eq:

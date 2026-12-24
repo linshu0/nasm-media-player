@@ -1,4 +1,4 @@
-; 睡眠定时 production integration helpers.
+;  production integration helpers.
 ; State and actions remain in sleep_timer.inc; this module only converts the
 ; armed deadline to a scheduler interval using a caller-supplied clock value.
 

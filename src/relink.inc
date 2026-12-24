@@ -1,5 +1,5 @@
 ; ============================================================
-; 相关功能 v1：丢失曲目的显式 Relink 最小切片
+;  v1：丢失曲目的显式 Relink 最小切片
 ;
 ; 输入槽必须处于 MISSING/UNAVAILABLE，新文件必须是 BASS 可打开的普通文件。
 ; 原稳定 ID、slot 映射、generation/next_id/count 与 v1 格式保持不变；
@@ -18,7 +18,7 @@ RELINK_IDENTITY_ERROR           equ 8
 RELINK_LIBRARY_SAVE_FAILED      equ 9
 RELINK_ROLLBACK_FAILED          equ 10
 
-global track_relink, relink_prompt_slot
+global track_relink, relink_write_library, relink_prompt_slot
 global g_relink_test_fail_library_save
 
 section .bss
@@ -37,52 +37,11 @@ s_relink_failed:
 
 section .text
 
-; rcx=输入路径，rdx=固定容量目标。复制并应用身份册的 ASCII/斜杠规范。
+; rcx=输入路径，rdx=固定容量目标。保留原始大小写与斜杠，只做统一非空/容量/UT 校验并复制。
+; 身份册在 identity_rebind_path 内另行规范化用于查找和去重，不得改写实际路径。
 relink_canonicalize:
-    push rdi
-    test rcx, rcx
-    jz .no
-    test rdx, rdx
-    jz .no
-    mov r10, rcx
-    mov r8, rdx
-    mov rdi, rdx
-    xor eax, eax
-    mov ecx, MEDIA_PATH_CAPACITY_CHARS*2 / 8
-    cld
-    rep stosq
-    mov rdi, r8
-    xor r9d, r9d
-.copy:
-    movzx eax, word [r10]
-    test eax, eax
-    jz .end
-    cmp r9d, MEDIA_PATH_CAPACITY_CHARS-1
-    jae .no
-    cmp eax, 0x5C
-    jne .slash_done
-    mov eax, 0x2F
-.slash_done:
-    cmp eax, 'A'
-    jb .case_done
-    cmp eax, 'Z'
-    ja .case_done
-    add eax, 0x20
-.case_done:
-    mov [rdi+r9*2], ax
-    inc r9d
-    add r10, 2
-    jmp .copy
-.end:
-    test r9d, r9d
-    jz .no
-    mov eax, 1
-    pop rdi
-    ret
-.no:
-    xor eax, eax
-    pop rdi
-    ret
+    xchg rcx, rdx
+    jmp path_copy
 
 ; rcx=路径；存在且不是目录/设备时返回 1。
 relink_is_regular_file:
@@ -123,7 +82,7 @@ relink_path_exists:
     add rsp, 0x28
     ret
 
-; rcx=规范路径。使用现有 BASS 解码打开能力验证，随后只释放探针句柄。
+; rcx=实际文件路径。使用现有 BASS 解码打开能力验证，随后只释放探针句柄。
 relink_probe_bass:
     sub rsp, 0x48
     test rcx, rcx
@@ -166,6 +125,8 @@ relink_write_library:
     push r13
     push r14
     push r15
+    push rsi
+    push rdi
     sub rsp, 0x30
     mov ebx, ecx
     mov r12, rdx
@@ -223,6 +184,8 @@ relink_write_library:
     mov rdx, r13
     call write_file_atomic
     add rsp, 0x30
+    pop rdi
+    pop rsi
     pop r15
     pop r14
     pop r13
@@ -232,6 +195,8 @@ relink_write_library:
 .fail:
     xor eax, eax
     add rsp, 0x30
+    pop rdi
+    pop rsi
     pop r15
     pop r14
     pop r13
@@ -246,6 +211,8 @@ track_relink:
     push r13
     push r14
     push r15
+    push rsi
+    push rdi
     sub rsp, 0x50
     mov ebx, ecx
     mov r12, rdx
@@ -258,6 +225,8 @@ track_relink:
     cmp eax, FILE_STATE_MISSING
     je .state_ok
     cmp eax, FILE_STATE_UNAVAILABLE
+    je .state_ok
+    cmp eax, FILE_STATE_PERMISSION_DENIED
     jne .invalid_state
 .state_ok:
     mov rcx, r12
@@ -366,8 +335,9 @@ track_relink:
     call file_state_refresh_slot
     cmp ebx, [rel g_current]
     jne .success
+    xor ecx, ecx
+    call playback_state_set_intent
     call bass_release_stream
-    mov dword [rel g_playing], 0
     call cover_dispose
 .success:
     xor eax, eax
@@ -403,6 +373,8 @@ track_relink:
     mov eax, RELINK_CONFLICT
 .done:
     add rsp, 0x50
+    pop rdi
+    pop rsi
     pop r15
     pop r14
     pop r13
@@ -453,6 +425,8 @@ relink_prompt_slot:
     cmp eax, FILE_STATE_MISSING
     je .choose
     cmp eax, FILE_STATE_UNAVAILABLE
+    je .choose
+    cmp eax, FILE_STATE_PERMISSION_DENIED
     jne .done
 .choose:
     call relink_choose_file

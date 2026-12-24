@@ -1,4 +1,4 @@
-; 睡眠定时 minimal sleep-timer state core.
+;  minimal sleep-timer state core.
 ; Assembled and tested in isolation, then included by production without
 ; changing this pure core. Time is always supplied by the caller as unsigned
 ; 64-bit milliseconds, so the module makes no external calls.

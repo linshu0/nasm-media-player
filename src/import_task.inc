@@ -1,5 +1,5 @@
 ; ============================================================
-; 同步导入任务状态（导入进度）
+; 同步导入任务状态（）
 ; ============================================================
 ; This module is deliberately a leaf-only state machine.  It owns no worker,
 ; queue, timer or persistence and performs no calls.  All production batches

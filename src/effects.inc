@@ -40,7 +40,7 @@ section .text
 
 effects_init:
     sub rsp, 0x38
-    ; 修复 资源回滚：把 BASS_FX 句柄/函数指针/可用标记视为一个状态组统一回滚
+    ; 修复 ：把 BASS_FX 句柄/函数指针/可用标记视为一个状态组统一回滚
     mov qword [rel g_bass_fx_hmod], 0
     mov qword [rel g_pBASS_FX_GetVersion], 0
     mov qword [rel g_pBASS_FX_TempoCreate], 0

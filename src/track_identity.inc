@@ -1,5 +1,5 @@
 ; ============================================================
-; 稳定ID侧存 阶段 1：独立稳定曲目身份册核心（v1；阶段2增补活动清库接口）
+;  阶段 1：独立稳定曲目身份册核心（v1；阶段2增补活动清库接口）
 ;
 ; 本模块不接管 g_tracks、队列/历史/歌单/元数据/歌词或现有 DAT。
 ; 调用者提供 TRACK_IDENTITY_FILE_SIZE 字节的可写册内存；内存布局与
@@ -136,56 +136,59 @@ identity_same_file_w:
     pop rbx
     ret
 
-; rcx=输入 UTF-16 路径，rdx=hash 输出，r8d=长度输出，r9d=要求已是规范形式
+; rcx=输入 UT 路径，rdx=hash 输出，r8d=长度输出，r9d=要求已是规范形式
 ; 返回 OK；空、超 519 字符或非规范形式返回 INVALID。
 identity_canonical_hash:
     push rbx
     push rsi
     push rdi
+    push r12
+    push r13
+    sub rsp, 0x30
     mov rbx, rcx
     mov rsi, rdx
     mov rdi, r8
-    mov r8d, r9d
-    mov rax, TID_FNV_OFFSET
-    mov r10, TID_FNV_PRIME
-    xor r11d, r11d
+    mov [rsp+0x20], r9d
+    test rdx, rdx
+    jz .bad
+    test r8, r8
+    jz .bad
+    mov edx, MEDIA_PATH_MAX_CONTENT_CHARS
+    lea r8, [rsp+0x24]
+    call media_utf16_measure_bounded
+    cmp eax, MEDIA_TEXT_OK
+    jne .bad
+    mov r12d, [rsp+0x24]
+    mov r13, MEDIA_PATH_FNV64_OFFSET
 .loop:
-    movzx edx, word [rbx]
-    test edx, edx
+    test r12d, r12d
     jz .done
-    inc r11d
-    cmp r11d, TRACK_IDENTITY_PATH_CHARS - 1
-    ja .bad
-    mov r9d, edx
-    cmp edx, 0x5C
-    jne .not_slash
-    mov r9d, 0x2F
-.not_slash:
-    cmp edx, 'A'
-    jb .mapped
-    cmp edx, 'Z'
-    ja .mapped
-    add r9d, 0x20
-.mapped:
-    cmp edx, r9d
+    movzx edx, word [rbx]
+    mov ecx, edx
+    call media_path_project_unit
+    cmp eax, edx
     je .canonical
-    test r8d, r8d
+    cmp dword [rsp+0x20], 0
     jnz .bad
 .canonical:
-    xor rax, r9
-    imul rax, r10
+    mov rcx, r13
+    call media_path_hash_fnv1a64_unit
+    mov r13, rax
     add rbx, 2
+    dec r12d
     jmp .loop
 .done:
-    test r11d, r11d
-    jz .bad
-    mov [rsi], rax
-    mov [rdi], r11d
+    mov [rsi], r13
+    mov eax, [rsp+0x24]
+    mov [rdi], eax
     mov eax, TRACK_IDENTITY_OK
     jmp .ret
 .bad:
     mov eax, TRACK_IDENTITY_INVALID
 .ret:
+    add rsp, 0x30
+    pop r13
+    pop r12
     pop rdi
     pop rsi
     pop rbx
@@ -193,34 +196,8 @@ identity_canonical_hash:
 
 ; 内部：rcx=输入路径，rdx=已规范保存的路径；等价返回 1。
 identity_path_matches_stored:
-.loop:
-    movzx eax, word [rcx]
-    movzx r8d, word [rdx]
-    test eax, eax
-    jz .end
-    cmp eax, 0x5C
-    jne .slash_done
-    mov eax, 0x2F
-.slash_done:
-    cmp eax, 'A'
-    jb .case_done
-    cmp eax, 'Z'
-    ja .case_done
-    add eax, 0x20
-.case_done:
-    cmp eax, r8d
-    jne .no
-    add rcx, 2
-    add rdx, 2
-    jmp .loop
-.end:
-    test r8d, r8d
-    jnz .no
-    mov eax, 1
-    ret
-.no:
-    xor eax, eax
-    ret
+    mov r8d, MEDIA_PATH_MAX_CONTENT_CHARS
+    jmp media_path_compare_bounded
 
 ; 内部：返回全部 256 条记录槽的 FNV-1a 64 校验值。
 identity_compute_checksum:
@@ -802,7 +779,8 @@ identity_register_path:
     pop rbx
     ret
 
-; rcx=有效册，rdx=已有活动 ID，r8=新的规范路径。只改该 ID 记录的
+; rcx=有效册，rdx=已有活动 ID，r8=新的实际路径。本函数仅在身份册内部按
+; ASCII/斜杠规范化后计算哈希并保存，不改写调用者的实际路径。只改该 ID 记录的
 ; 路径/哈希/长度并重算整册 checksum；ID、generation、flags、next_id、
 ; count 与格式版本保持不变。另一 ID（含墓碑）占同文本或同 FileId 时拒绝。
 identity_rebind_path:
@@ -823,7 +801,7 @@ identity_rebind_path:
     jz .invalid
     lea rdx, [rsp+0x38]
     lea r8, [rsp+0x40]
-    mov r9d, 1
+    xor r9d, r9d
     call identity_canonical_hash
     test eax, eax
     jnz .invalid
@@ -895,14 +873,25 @@ identity_rebind_path:
     mov rsi, [rsp+0x30]
     lea rdi, [r8 + TRACK_IDENTITY_REC_PATH]
 .copy_path:
-    mov ax, [rsi]
-    mov [rdi], ax
-    test ax, ax
+    movzx eax, word [rsi]
+    test eax, eax
     jz .copied
+    cmp eax, 0x5C
+    jne .copy_slash_done
+    mov eax, 0x2F
+.copy_slash_done:
+    cmp eax, 'A'
+    jb .copy_case_done
+    cmp eax, 'Z'
+    ja .copy_case_done
+    add eax, 0x20
+.copy_case_done:
+    mov [rdi], ax
     add rsi, 2
     add rdi, 2
     jmp .copy_path
 .copied:
+    mov word [rdi], 0
     mov rcx, rbx
     call identity_rehash
     mov rcx, rbx
@@ -1014,7 +1003,7 @@ identity_find_path:
     pop rbx
     ret
 
-; rcx=册，rdx=ID，r8=输出 UTF-16 路径，r9d=输出容量（含终止符）。
+; rcx=册，rdx=ID，r8=输出 UT 路径，r9d=输出容量（含终止符）。
 identity_get_path:
     push rbx
     push rsi

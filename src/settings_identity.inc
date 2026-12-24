@@ -1,5 +1,5 @@
 ; ============================================================
-; 稳定ID侧存 阶段5：上次播放曲目稳定引用侧存（settings_ids_v1.dat）
+;  阶段5：上次播放曲目稳定引用侧存（settings_ids_v1.dat）
 ;
 ; 旧 settings.dat 仍为 v9 / 668 字节。侧存固定 56 字节：magic、版本、
 ; generation、旧设置完整字节 FNV-64、last_track ID、状态、保留和整体校验。
@@ -13,11 +13,14 @@ SETTINGS_IDS_FNV_OFFSET equ 0xCBF29CE484222325
 SETTINGS_IDS_FNV_PRIME  equ 0x00000100000001B3
 
 global settings_identity_build_path, settings_identity_load
-global settings_identity_save, settings_identity_apply_pending
+global settings_identity_save, settings_identity_flush, settings_identity_apply_pending
 global settings_identity_discard_pending, settings_identity_set_checksum
 global g_settings_identity_path, g_settings_identity_buf
 global g_settings_identity_load_status, g_settings_identity_save_status
 global g_settings_identity_save_blocked
+global g_settings_identity_save_dirty, g_settings_identity_save_candidate
+global g_settings_identity_save_pending_status, g_settings_identity_recovery_pending
+global g_settings_identity_recovery_barrier
 
 section .bss
 alignb 8
@@ -26,6 +29,11 @@ g_settings_identity_buf         resb SETTINGS_IDS_HEADER_SIZE
 g_settings_identity_load_status resd 1
 g_settings_identity_save_status resd 1
 g_settings_identity_save_blocked resd 1
+g_settings_identity_save_dirty      resd 1
+g_settings_identity_save_candidate  resd 1
+g_settings_identity_save_pending_status resd 1
+g_settings_identity_recovery_pending     resd 1
+g_settings_identity_recovery_barrier     resd 1
 g_settings_identity_pending      resd 1
 g_settings_identity_pending_gen  resq 1
 g_settings_identity_pending_id   resq 1
@@ -101,9 +109,12 @@ settings_identity_save:
     mov [rsp+0x20], rcx
     mov [rsp+0x28], edx
     mov dword [rel g_settings_identity_save_status], SETTINGS_IDS_SAVE_UNUSED
+    mov dword [rel g_settings_identity_save_candidate], 0
+    mov dword [rel g_settings_identity_recovery_pending], 0
     cmp dword [rel g_settings_identity_save_blocked], 0
     je .check_input
     mov dword [rel g_settings_identity_save_status], SETTINGS_IDS_SAVE_BLOCKED
+    mov dword [rel g_settings_identity_save_dirty], 1
     jmp .fail
 .check_input:
     test rcx, rcx
@@ -141,6 +152,8 @@ settings_identity_save:
 
     ; 先假定不活动；只有旧设置槽确属当前媒体库且身份册能给出非零 ID 才升级。
     mov dword [rsp+0x34], 0
+    cmp dword [rel g_settings_identity_recovery_barrier], 0
+    jne .checksum
     mov rax, [rsp+0x20]
     mov ecx, [rax+52]
     mov [rsp+0x38], ecx
@@ -161,6 +174,12 @@ settings_identity_save:
     mov dword [rsp+0x34], 1
 
 .checksum:
+    mov eax, SETTINGS_IDS_SAVE_NO_ID
+    cmp dword [rsp+0x34], 0
+    je .pending_status_ready
+    mov eax, SETTINGS_IDS_SAVE_ACTIVE
+.pending_status_ready:
+    mov [rel g_settings_identity_save_pending_status], eax
     call settings_identity_set_checksum
     call settings_identity_build_path
     test eax, eax
@@ -171,6 +190,8 @@ settings_identity_save:
     call write_file_atomic
     test eax, eax
     jz .io
+    mov dword [rel g_settings_identity_save_dirty], 0
+    mov dword [rel g_settings_identity_save_candidate], 0
     cmp dword [rsp+0x34], 0
     je .inactive_written
     mov dword [rel g_settings_identity_save_status], SETTINGS_IDS_SAVE_ACTIVE
@@ -183,16 +204,67 @@ settings_identity_save:
     jmp .done
 .invalid:
     mov dword [rel g_settings_identity_save_status], SETTINGS_IDS_SAVE_INVALID
+    mov dword [rel g_settings_identity_save_dirty], 1
     jmp .fail
 .generation:
     mov dword [rel g_settings_identity_save_status], SETTINGS_IDS_SAVE_GENERATION
+    mov dword [rel g_settings_identity_save_dirty], 1
     jmp .fail
 .io:
     mov dword [rel g_settings_identity_save_status], SETTINGS_IDS_SAVE_IO
+    mov dword [rel g_settings_identity_save_dirty], 1
+    mov dword [rel g_settings_identity_save_candidate], 1
 .fail:
     xor eax, eax
 .done:
     add rsp, 0x48
+    ret
+
+; 重放失败时保留的精确候选；冷启动失配则从已提交旧设置域重建。
+settings_identity_flush:
+    sub rsp, 0x38
+    cmp dword [rel g_settings_identity_save_dirty], 0
+    jne .retry
+    cmp dword [rel g_settings_identity_recovery_pending], 0
+    je .clean
+    mov dword [rel g_settings_identity_recovery_pending], 0
+    mov dword [rel g_settings_identity_recovery_barrier], 1
+    lea rcx, [rel g_settings_buf]
+    mov edx, 668
+    call settings_identity_save
+    mov dword [rel g_settings_identity_recovery_barrier], 0
+    cmp dword [rel g_settings_identity_save_dirty], 0
+    je .clean
+    xor eax, eax
+    jmp .done
+.retry:
+    cmp dword [rel g_settings_identity_save_candidate], 0
+    je .fail
+    call settings_identity_build_path
+    test eax, eax
+    jz .io
+    lea rcx, [rel g_settings_identity_path]
+    lea rdx, [rel g_settings_identity_buf]
+    mov r8d, SETTINGS_IDS_HEADER_SIZE
+    call write_file_atomic
+    test eax, eax
+    jz .io
+    mov dword [rel g_settings_identity_save_dirty], 0
+    mov dword [rel g_settings_identity_save_candidate], 0
+    mov eax, [rel g_settings_identity_save_pending_status]
+    mov [rel g_settings_identity_save_status], eax
+    mov eax, 1
+    jmp .done
+.io:
+    mov dword [rel g_settings_identity_save_status], SETTINGS_IDS_SAVE_IO
+    mov dword [rel g_settings_identity_save_dirty], 1
+.fail:
+    xor eax, eax
+    jmp .done
+.clean:
+    mov eax, 1
+.done:
+    add rsp, 0x38
     ret
 
 ; rcx=本次完整读取的旧设置缓冲，edx=实际字节数，r8d=是否 v9/668 完整旧设置。
@@ -205,6 +277,10 @@ settings_identity_load:
     mov dword [rel g_settings_identity_load_status], SETTINGS_IDS_LOAD_UNUSED
     mov dword [rel g_settings_identity_save_blocked], 0
     mov dword [rel g_settings_identity_pending], 0
+    mov dword [rel g_settings_identity_save_dirty], 0
+    mov dword [rel g_settings_identity_save_candidate], 0
+    mov dword [rel g_settings_identity_recovery_pending], 0
+    mov dword [rel g_settings_identity_recovery_barrier], 0
     call settings_identity_build_path
     test eax, eax
     jz .path_fail
@@ -379,6 +455,21 @@ settings_identity_load:
     mov dword [rel g_settings_identity_load_status], SETTINGS_IDS_LOAD_PATH
     xor eax, eax
 .done:
+    cmp dword [rsp+0x84], 0
+    je .status_done
+    mov edx, [rel g_settings_identity_load_status]
+    cmp edx, SETTINGS_IDS_LOAD_ABSENT
+    je .recovery
+    cmp edx, SETTINGS_IDS_LOAD_GENERATION
+    je .recovery
+    cmp edx, SETTINGS_IDS_LOAD_DIGEST
+    je .recovery
+    cmp edx, SETTINGS_IDS_LOAD_UNRESOLVED
+    je .recovery
+    jmp .status_done
+.recovery:
+    mov dword [rel g_settings_identity_recovery_pending], 1
+.status_done:
     add rsp, 0xa8
     ret
 

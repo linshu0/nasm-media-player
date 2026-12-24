@@ -4,6 +4,7 @@
 global identity_capacity_feedback_record_batch, identity_capacity_feedback_clear_batch
 global identity_capacity_feedback_batch_kind
 global g_import_identity_capacity_full_count, g_import_identity_capacity_exhausted_count
+global save_library_no_notify
 
 section .bss
 LIBRARY_BUF_BYTES equ 16 + MAX_TRACKS*(1040+4)
@@ -41,6 +42,19 @@ build_library_path:
     ret
 
 save_library:
+    sub rsp, 0x28
+    call save_library_no_notify
+    test eax, eax
+    jnz .done
+    call notify_save_failure
+    xor eax, eax
+.done:
+    add rsp, 0x28
+    ret
+
+; 不显示错误窗口的曲库写入核心。  把它放在身份册之后；
+; 失败时由调用者恢复内存和身份册，不能直接退出而留下半个事务。
+save_library_no_notify:
     push rdi
     push rsi
     sub rsp, 0x48
@@ -98,7 +112,7 @@ save_library:
     test eax, eax
     jnz .saved
 .save_failed:
-    call notify_save_failure
+    xor eax, eax
 .saved:
     add rsp, 0x48
     pop rsi
@@ -133,7 +147,7 @@ load_library:
     mov [rsp+0x44], eax
     mov rcx, [rsp+0x38]
     call [__imp_CloseHandle]
-    ; 修复 边界校验：ReadFile 失败或 UTF-16 字节数为奇数时拒绝解析
+    ; 修复 ：ReadFile 失败或 UT 字节数为奇数时拒绝解析
     cmp dword [rsp+0x44], 0
     je .load_fail
     mov eax, [rsp+0x40]
@@ -233,14 +247,6 @@ process_import_selection:
     call import_audio_path
     jmp .done
 .batch:
-    cmp dword [rel g_track_count], MAX_TRACKS
-    jl .batch_ok
-    xor ecx, ecx
-    lea rdx, [rel s_library_full]
-    lea r8, [rel s_app_name]
-    xor r9d, r9d
-    call [__imp_MessageBoxW]
-    jmp .done
 .batch_ok:
     mov eax, [rel g_track_count]
     mov [rsp+0x30], eax
@@ -269,6 +275,7 @@ process_import_selection:
     jz .done
 .slash_ok:
     call import_task_reset
+    call import_result_reset_batch
     call import_progress_ui_begin
     mov dword [rel g_import_silent], 1
 .batch_loop:
@@ -352,25 +359,10 @@ identity_capacity_feedback_batch_kind:
 .done:
     ret
 
-; 批尾只显示一次汇总警告；无论本次是否需提示，都清掉本批计数。
+; 批尾统一汇总已经包含身份册容量文本。此钩子只清理计数，保留原有
+;  调用边界，不再创建第二个对话框。
 identity_capacity_feedback_show_batch:
-    sub rsp, 0x38
-    call identity_capacity_feedback_batch_kind
-    test eax, eax
-    jz .clear
-    mov ecx, eax
-    call identity_capacity_feedback_message
-    test rax, rax
-    jz .clear
-    mov [rsp+0x20], rax
-    xor ecx, ecx
-    mov rdx, [rsp+0x20]
-    lea r8, [rel s_app_name]
-    mov r9d, 0x30                    ; MB_OK | MB_ICONWARNING
-    call [__imp_MessageBoxW]
-.clear:
     call identity_capacity_feedback_clear_batch
-    add rsp, 0x38
     ret
 
 ; ecx=导入开始前的曲目数；完成批量导入并切到第一首新曲目
@@ -393,7 +385,8 @@ finish_batch_import:
     mov [rel g_current], eax
     mov [rel g_selected], eax
     mov dword [rel g_pos_tenths], 0
-    mov dword [rel g_playing], 1
+    mov ecx, PLAYBACK_INTENT_PLAY
+    call playback_state_set_intent
     mov ecx, [rel g_visible_rows]
     cmp eax, ecx
     jl .no_scroll
@@ -413,67 +406,21 @@ finish_batch_import:
     call invalidate_window
     jmp .capacity_feedback
 .failed:
-    xor ecx, ecx
     lea rdx, [rel s_import_no_new]
-    lea r8, [rel s_app_name]
-    xor r9d, r9d
-    call [__imp_MessageBoxW]
 .capacity_feedback:
-    ; 已先清 g_import_silent 并执行 flush。无新增曲目时先显示既有 .failed
-    ; 提示，再以独立对话框显示容量汇总，确保后者不会被前者吞掉。
+    ; 已先清 g_import_silent 并执行 flush。任务先封口，统一详情和旧总量
+    ; 合计为批尾唯一一次界面汇总；随后仅清理身份容量计数。
     call import_task_finish
+    call import_feedback_show_batch
     call identity_capacity_feedback_show_batch
 .done:
     add rsp, 0x38
     ret
 
-; rcx, rdx = UTF-16 路径；忽略 / 与 \ 及 ASCII 大小写比较，相等返回 1
+; rcx, rdx = UT 路径；忽略 / 与 \ 及 ASCII 大小写比较，相等返回 1
 paths_equal_w:
-    ; 防御无效参数：供导入/稳定身份等路径比较调用，不能解引用空指针。
-    test rcx, rcx
-    jz .no
-    test rdx, rdx
-    jz .no
-.loop:
-    movzx eax, word [rcx]
-    movzx r8d, word [rdx]
-    test eax, eax
-    jz .end
-    test r8d, r8d
-    jz .no
-    cmp eax, 0x2F
-    jne .n1
-    mov eax, 0x5C
-.n1:
-    cmp r8d, 0x2F
-    jne .n2
-    mov r8d, 0x5C
-.n2:
-    cmp eax, 'A'
-    jb .case2
-    cmp eax, 'Z'
-    ja .case2
-    add eax, 0x20
-.case2:
-    cmp r8d, 'A'
-    jb .cmp
-    cmp r8d, 'Z'
-    ja .cmp
-    add r8d, 0x20
-.cmp:
-    cmp eax, r8d
-    jne .no
-    add rcx, 2
-    add rdx, 2
-    jmp .loop
-.end:
-    test r8d, r8d
-    jnz .no
-    mov eax, 1
-    ret
-.no:
-    xor eax, eax
-    ret
+    mov r8d, MEDIA_PATH_MAX_CONTENT_CHARS
+    jmp media_path_compare_bounded
 
 ; rcx=完整路径；返回第一个匹配的导入曲目索引，找不到返回 -1
 find_track_by_path:
@@ -525,7 +472,8 @@ play_existing_track:
     mov [rel g_current], eax
     mov [rel g_selected], eax
     mov dword [rel g_pos_tenths], 0
-    mov dword [rel g_playing], 1
+    mov ecx, PLAYBACK_INTENT_PLAY
+    call playback_state_set_intent
     mov ecx, [rel g_visible_rows]
     cmp eax, ecx
     jl .no_scroll
@@ -551,46 +499,23 @@ clear_import_library:
     call [__imp_MessageBoxW]
     cmp eax, 6
     jne .done
-    ; 身份册是清库事务的第一段：墓碑化与原子保存成功后才允许动旧曲库。
-    ; 失败时 prepare_clear 已恢复内存前像，g_tracks/library.dat 均保持原状。
-    call identity_runtime_prepare_clear
+    call library_clear_transaction
     test eax, eax
-    jz .identity_clear_ready
+    jz .committed
+    cmp eax, 11
+    je .rollback_failed
     call notify_save_failure
     jmp .done
-.identity_clear_ready:
-    call identity_runtime_clear_slots
-    mov eax, [rel g_current]
-    cmp eax, TRACK_COUNT
-    jl .current_ok
-    mov dword [rel g_current], 0
-    mov dword [rel g_selected], 0
-    mov dword [rel g_pos_tenths], 0
-    mov dword [rel g_playing], 0
-    call bass_release_stream
-.current_ok:
-    mov dword [rel g_track_count], TRACK_COUNT
-    ; 修复 清槽隔离：清空导入槽位的元数据/歌词并释放封面缓存，避免新曲目复用下标串用旧数据
-    call metadata_clear_imported
-    call lyrics_clear_imported
-    call cover_dispose
-    call playlists_drop_removed_tracks
-    call history_init
-    ; 清库已推进 generation；立即把空历史与新代侧存落盘，避免旧代落盘形态
-    ; 在本次清库后继续被当作未消费的清除意图。失败保留 dirty 供退出重试。
-    call history_save_file
-    mov eax, [rel g_selected]
-    cmp eax, TRACK_COUNT
-    jl .selected_ok
-    mov eax, [rel g_current]
-    mov [rel g_selected], eax
-.selected_ok:
-    call search_clear_state
-    mov dword [rel g_view], 0
-    call queue_sync
+.rollback_failed:
+    xor ecx, ecx
+    lea rdx, [rel s_clear_rollback_failed]
+    lea r8, [rel s_app_name]
+    mov r9d, 0x30
+    call [__imp_MessageBoxW]
+    jmp .done
+.committed:
     call rebuild_view
     call layout_update
-    call save_library
     call invalidate_window
 .done:
     add rsp, 0x28

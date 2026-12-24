@@ -1,10 +1,10 @@
 ; ============================================================================
-; 搜索增强 readonly search normalization core (embedded by production search)
+;  readonly search normalization core (embedded by production search)
 ;
-; This is deliberately a narrow UTF-16 search rule, not a general Unicode
+; This is deliberately a narrow UT search rule, not a general Unicode
 ; normalizer.  It performs no general NFC/NFKC normalization and no general
 ; case folding.  It maps U+FF01..U+FF5E to ASCII, lowercases ASCII A..Z,
-; maps U+3000 to U+0020, and preserves every other UTF-16 code point exactly.
+; maps U+3000 to U+0020, and preserves every other UT code point exactly.
 ; Surrogate pairs remain complete pairs; an isolated surrogate is invalid.
 ; ============================================================================
 
@@ -26,10 +26,10 @@ section .text
 ; normalize_to_buffer
 ;
 ; Windows x64 ABI:
-;   rcx       = const UTF-16 code-unit array (source)
-;   edx       = source length in UTF-16 code units
-;   r8        = writable UTF-16 destination
-;   r9d       = destination capacity in UTF-16 code units, including NUL
+;   rcx       = const UT code-unit array (source)
+;   edx       = source length in UT code units
+;   r8        = writable UT destination
+;   r9d       = destination capacity in UT code units, including NUL
 ;   [rsp+40]  = optional DWORD length-output pointer at function entry; NULL
 ;               means no length output (the caller still supplies the stack
 ;               slot, as for any fifth Windows x64 argument)
@@ -41,7 +41,7 @@ section .text
 ; The usable capacity is min(r9d, 1024), so the documented maximum is always
 ; 1023 output code units plus one terminating NUL.  Source is never written.
 ; A source code unit U+0000 is invalid because the output is a completed
-; NUL-terminated UTF-16 string.
+; NUL-terminated UT string.
 ;
 ; Returns:
 ;    1  OK: complete normalized output and NUL were written
@@ -244,8 +244,8 @@ normalize_to_buffer:
 ; search_norm_contains
 ;
 ; Windows x64 ABI:
-;   rcx = const UTF-16 haystack, edx = haystack length in code units
-;   r8  = const UTF-16 needle,   r9d = needle length in code units
+;   rcx = const UT haystack, edx = haystack length in code units
+;   r8  = const UT needle,   r9d = needle length in code units
 ; Returns eax = 1 when found, 0 when absent, -1 for INVALID or TRUNCATED.
 ;
 ; Both operands are normalized independently with the 1024-unit rule above.

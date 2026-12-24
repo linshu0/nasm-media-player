@@ -1,4 +1,4 @@
-; 容量告警 容量告警的纯分类与消息选择。
+; / 容量告警的纯分类与消息选择。
 ; 本文件不调用界面 API；调用者须等导入/播放入口完成后再显示所选消息。
 
 %ifndef IDENTITY_CAPACITY_FEEDBACK_INC
@@ -67,7 +67,7 @@ identity_capacity_feedback_classify:
     mov eax, IDENTITY_CAPACITY_FEEDBACK_EXHAUSTED
     ret
 
-; ecx=反馈类别；返回只读 UTF-16 消息指针，非容量类别返回 NULL。
+; ecx=反馈类别；返回只读 UT 消息指针，非容量类别返回 NULL。
 identity_capacity_feedback_message:
     xor eax, eax
     cmp ecx, IDENTITY_CAPACITY_FEEDBACK_FULL

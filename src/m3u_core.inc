@@ -1,7 +1,7 @@
 bits 64
 default rel
 
-; 歌单导入导出 pure in-memory M3U/M3U8 core.  There are no imports, I/O calls,
+;  pure in-memory M3U/M3U8 core.  There are no imports, I/O calls,
 ; heap allocations, globals, or retained pointers to caller input.
 ;
 ; m3u_core_parse(src, src_bytes, output, output_bytes)
@@ -16,7 +16,7 @@ default rel
 ;   entries begin at +32; each entry is 32 bytes:
 ;   path offset, path bytes, title offset, title bytes,
 ;   duration offset, duration bytes, flags, reserved.
-; Strings are un-terminated UTF-16LE.  Flag bit 0 records #EXTINF presence.
+; Strings are un-terminated UTLE.  Flag bit 0 records #EXTINF presence.
 
 %define M3U_OK                      0
 %define M3U_ERR_NULL                1
@@ -153,7 +153,7 @@ m3u_validate_utf8:
     mov eax, M3U_ERR_BAD_UTF8
     ret
 
-; Append validated UTF-8 as UTF-16LE.  rdi=start, rsi=byte length.
+; Append validated UT as UTLE.  rdi=start, rsi=byte length.
 ; Uses caller's rbp=used, r14=output, r15d=capacity.
 ; Returns eax=status, r10d=start offset, r11d=written bytes.  Callee-saved
 ; registers other than the established rbp contract are preserved.
@@ -519,7 +519,7 @@ m3u_core_parse:
     pop rbx
     ret
 
-; Validate UTF-16LE text and reject line separators/control injection.
+; Validate UTLE text and reject line separators/control injection.
 ; rdi=ptr, rsi=byte length. eax=status.
 m3u_validate_utf16_line:
     test rsi, 1
@@ -574,7 +574,7 @@ m3u_validate_utf16_line:
     mov eax, M3U_ERR_BAD_STRUCT
     ret
 
-; Serializer-side duration grammar for stored UTF-16LE text.
+; Serializer-side duration grammar for stored UTLE text.
 ; rdi=ptr, rsi=bytes. eax=status.
 m3u_validate_utf16_duration:
     test rsi, 1
@@ -650,7 +650,7 @@ m3u_append_literal:
     mov eax, M3U_ERR_CAPACITY
     ret
 
-; Append validated UTF-16LE text as UTF-8. rdi=src, rsi=bytes.
+; Append validated UTLE text as UT. rdi=src, rsi=bytes.
 m3u_append_utf16_as_utf8:
     mov rax, rsi
     shr rax, 1

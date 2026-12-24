@@ -1,5 +1,5 @@
 ; ============================================================
-; 稳定ID侧存 阶段8：歌词稳定归属侧存（lyrics_ids_v1.dat）
+;  阶段8：歌词稳定归属侧存（lyrics_ids_v1.dat）
 ;
 ; 旧 lyrics.dat v3 不变；本侧存以“旧槽 -> uint64 稳定 ID”保存完整快照。
 ; 加载先在独立缓冲内按 ID 重建整个歌词域，全部记录唯一可解析才提交；
@@ -12,11 +12,14 @@
 LYRICS_IDS_FNV_OFFSET equ 0xCBF29CE484222325
 LYRICS_IDS_FNV_PRIME  equ 0x00000100000001B3
 
-global lyrics_identity_build_path, lyrics_identity_load, lyrics_identity_save
+global lyrics_identity_build_path, lyrics_identity_load, lyrics_identity_save, lyrics_identity_flush
 global lyrics_identity_set_checksum
 global g_lyrics_identity_path, g_lyrics_identity_buf
 global g_lyrics_identity_load_status, g_lyrics_identity_save_status
 global g_lyrics_identity_save_blocked, g_lyrics_identity_binding_untrusted
+global g_lyrics_identity_save_dirty, g_lyrics_identity_save_candidate
+global g_lyrics_identity_save_pending_status, g_lyrics_identity_recovery_pending
+global g_lyrics_identity_recovery_barrier
 
 section .bss
 alignb 8
@@ -27,6 +30,12 @@ g_lyrics_identity_load_status  resd 1
 g_lyrics_identity_save_status  resd 1
 g_lyrics_identity_save_blocked resd 1
 g_lyrics_identity_binding_untrusted resd 1
+; 与 metadata 相同：候选镜像是已随旧 DAT 提交的快照，不表示新主文件格式。
+g_lyrics_identity_save_dirty      resd 1
+g_lyrics_identity_save_candidate  resd 1
+g_lyrics_identity_save_pending_status resd 1
+g_lyrics_identity_recovery_pending     resd 1
+g_lyrics_identity_recovery_barrier     resd 1
 
 section .data
 s_lyrics_identity_magic:
@@ -98,10 +107,13 @@ lyrics_identity_save:
     mov [rsp+0x70], rcx
     mov [rsp+0x78], edx
     mov dword [rel g_lyrics_identity_save_status], LYRICS_IDS_SAVE_UNUSED
+    mov dword [rel g_lyrics_identity_save_candidate], 0
+    mov dword [rel g_lyrics_identity_recovery_pending], 0
 
     cmp dword [rel g_lyrics_identity_save_blocked], 0
     je .check_input
     mov dword [rel g_lyrics_identity_save_status], LYRICS_IDS_SAVE_BLOCKED
+    mov dword [rel g_lyrics_identity_save_dirty], 1
     jmp .fail
 .check_input:
     test rcx, rcx
@@ -146,6 +158,8 @@ lyrics_identity_save:
     ; 回退后的旧槽载荷无法证明属于当前槽 ID。此时只写不活动屏障；
     ; 调用者改动仍正常保存到旧 DAT，但不会伪造稳定绑定。
     cmp dword [rel g_lyrics_identity_binding_untrusted], 0
+    jne .barrier
+    cmp dword [rel g_lyrics_identity_recovery_barrier], 0
     jne .barrier
 
     ; 只有当前媒体库每个槽都取得唯一活动 ID，才形成可采用的完整快照。
@@ -241,6 +255,12 @@ lyrics_identity_save:
     mov dword [rel g_lyrics_identity_binding_untrusted], 1
 
 .write_side:
+    mov eax, LYRICS_IDS_SAVE_BARRIER
+    cmp dword [rsp+0x60], 0
+    je .pending_status_ready
+    mov eax, LYRICS_IDS_SAVE_ACTIVE
+.pending_status_ready:
+    mov [rel g_lyrics_identity_save_pending_status], eax
     call lyrics_identity_set_checksum
     call lyrics_identity_build_path
     test eax, eax
@@ -251,6 +271,8 @@ lyrics_identity_save:
     call write_file_atomic
     test eax, eax
     jz .io
+    mov dword [rel g_lyrics_identity_save_dirty], 0
+    mov dword [rel g_lyrics_identity_save_candidate], 0
     cmp dword [rsp+0x60], 0
     je .barrier_saved
     mov dword [rel g_lyrics_identity_save_status], LYRICS_IDS_SAVE_ACTIVE
@@ -262,18 +284,69 @@ lyrics_identity_save:
     jmp .done
 .invalid:
     mov dword [rel g_lyrics_identity_save_status], LYRICS_IDS_SAVE_INVALID
+    mov dword [rel g_lyrics_identity_save_dirty], 1
     jmp .fail
 .generation:
     mov dword [rel g_lyrics_identity_save_status], LYRICS_IDS_SAVE_GENERATION
+    mov dword [rel g_lyrics_identity_save_dirty], 1
     jmp .fail
 .io:
     mov dword [rel g_lyrics_identity_save_status], LYRICS_IDS_SAVE_IO
+    mov dword [rel g_lyrics_identity_save_dirty], 1
+    mov dword [rel g_lyrics_identity_save_candidate], 1
 .fail:
     xor eax, eax
 .done:
     add rsp, 0x88
     pop rsi
     pop rdi
+    ret
+
+; 重放失败时保留的精确候选；冷启动失配则从已提交旧歌词域重建。
+lyrics_identity_flush:
+    sub rsp, 0x38
+    cmp dword [rel g_lyrics_identity_save_dirty], 0
+    jne .retry
+    cmp dword [rel g_lyrics_identity_recovery_pending], 0
+    je .clean
+    mov dword [rel g_lyrics_identity_recovery_pending], 0
+    mov dword [rel g_lyrics_identity_recovery_barrier], 1
+    lea rcx, [rel g_lyrics_buf]
+    mov edx, LYRIC_TOTAL_BYTES
+    call lyrics_identity_save
+    mov dword [rel g_lyrics_identity_recovery_barrier], 0
+    cmp dword [rel g_lyrics_identity_save_dirty], 0
+    je .clean
+    xor eax, eax
+    jmp .done
+.retry:
+    cmp dword [rel g_lyrics_identity_save_candidate], 0
+    je .fail
+    call lyrics_identity_build_path
+    test eax, eax
+    jz .io
+    lea rcx, [rel g_lyrics_identity_path]
+    lea rdx, [rel g_lyrics_identity_buf]
+    mov r8d, LYRICS_IDS_FILE_SIZE
+    call write_file_atomic
+    test eax, eax
+    jz .io
+    mov dword [rel g_lyrics_identity_save_dirty], 0
+    mov dword [rel g_lyrics_identity_save_candidate], 0
+    mov eax, [rel g_lyrics_identity_save_pending_status]
+    mov [rel g_lyrics_identity_save_status], eax
+    mov eax, 1
+    jmp .done
+.io:
+    mov dword [rel g_lyrics_identity_save_status], LYRICS_IDS_SAVE_IO
+    mov dword [rel g_lyrics_identity_save_dirty], 1
+.fail:
+    xor eax, eax
+    jmp .done
+.clean:
+    mov eax, 1
+.done:
+    add rsp, 0x38
     ret
 
 ; rcx=本次解析出的完整内存域，edx=域字节数，r8d=磁盘上是否精确 v3。
@@ -288,6 +361,10 @@ lyrics_identity_load:
     mov dword [rel g_lyrics_identity_load_status], LYRICS_IDS_LOAD_UNUSED
     mov dword [rel g_lyrics_identity_save_blocked], 0
     mov dword [rel g_lyrics_identity_binding_untrusted], 0
+    mov dword [rel g_lyrics_identity_save_dirty], 0
+    mov dword [rel g_lyrics_identity_save_candidate], 0
+    mov dword [rel g_lyrics_identity_recovery_pending], 0
+    mov dword [rel g_lyrics_identity_recovery_barrier], 0
 
     call lyrics_identity_build_path
     test eax, eax
@@ -591,6 +668,27 @@ lyrics_identity_load:
 .fallback:
     xor eax, eax
 .done:
+    cmp dword [rsp+0x7C], 0
+    je .status_done
+    mov edx, [rel g_lyrics_identity_load_status]
+    cmp edx, LYRICS_IDS_LOAD_ABSENT
+    je .recovery
+    cmp edx, LYRICS_IDS_LOAD_GENERATION
+    je .recovery
+    cmp edx, LYRICS_IDS_LOAD_DIGEST
+    je .recovery
+    cmp edx, LYRICS_IDS_LOAD_DUPLICATE
+    je .recovery
+    cmp edx, LYRICS_IDS_LOAD_COUNT
+    je .recovery
+    cmp edx, LYRICS_IDS_LOAD_UNRESOLVED
+    je .recovery
+    cmp edx, LYRICS_IDS_LOAD_ORPHAN
+    je .recovery
+    jmp .status_done
+.recovery:
+    mov dword [rel g_lyrics_identity_recovery_pending], 1
+.status_done:
     add rsp, 0xD8
     pop rsi
     pop rdi

@@ -31,6 +31,7 @@ g_settings_density resd 1
 g_set_search_mask resd 1
 g_set_search_head_mask resd 1
 g_desktop_lyrics_enabled resd 1
+g_settings_auto_lrc resd 1
 g_eq_custom_pos resd 3
 g_settings_font_mode resd 1
 g_custom_font_path resb MEDIA_PATH_CAPACITY_CHARS*2
@@ -98,6 +99,8 @@ set_search_terms_head_density:
     dq s_set_density, s_mi_density, s_density_normal, s_density_compact, s_density_loose, 0
 
 section .text
+
+global g_settings_auto_lrc
 
 settings_build_path:
     sub rsp, 0x28
@@ -187,7 +190,7 @@ settings_update_search:
     ret
 
 settings_terms_match:
-    ; rcx = 以 0 结尾的 UTF-16 字符串指针数组；命中返回 1
+    ; rcx = 以 0 结尾的 UT 字符串指针数组；命中返回 1
     sub rsp, 0x28
     mov [rsp+0x20], rcx
 .loop:
@@ -210,7 +213,27 @@ settings_terms_match:
     add rsp, 0x28
     ret
 
+global settings_save_no_notify
+
 settings_save:
+    sub rsp, 0x28
+    call settings_save_core
+    test eax, eax
+    jnz .done
+    call notify_save_failure
+    xor eax, eax
+.done:
+    add rsp, 0x28
+    ret
+
+;   事务入口；旧设置和稳定 last_track 侧存的状态分别由调用者核对。
+settings_save_no_notify:
+    sub rsp, 0x28
+    call settings_save_core
+    add rsp, 0x28
+    ret
+
+settings_save_core:
     sub rsp, 0x68
     mov dword [rel g_settings_identity_save_status], SETTINGS_IDS_SAVE_UNUSED
     lea rdx, [rel g_settings_buf]
@@ -280,7 +303,9 @@ settings_save:
     mov [rdx+128], eax
     mov eax, [rel g_eq_custom_pos+8]
     mov [rdx+132], eax
-    mov dword [rdx+136], 0
+    mov eax, [rel g_settings_auto_lrc]
+    and eax, 1
+    mov [rdx+136], eax
     mov dword [rdx+140], 0
     mov eax, [rel g_settings_font_mode]
     mov [rdx+144], eax
@@ -307,7 +332,7 @@ settings_save:
     mov eax, 1
     jmp .saved
 .save_failed:
-    call notify_save_failure
+    xor eax, eax
 .saved:
     add rsp, 0x68
     ret
@@ -325,6 +350,7 @@ settings_load:
     mov dword [rel g_volume], 100
     mov dword [rel g_fade_enabled], 1
     mov dword [rel g_desktop_lyrics_enabled], 0
+    mov dword [rel g_settings_auto_lrc], 0
     mov dword [rel g_settings_last_track], 0
     mov dword [rel g_settings_last_pos], 0
     mov dword [rel g_settings_win_valid], 0
@@ -419,6 +445,18 @@ settings_load:
     jne .version_ok
     mov dword [rsp+0x50], 1
 .version_ok:
+    ; v9 保留字 offset+136 作为自动加载开关。旧版本忽略未知尾字段，
+    ; 文件大小、版本和身份侧存摘要契约均保持不变。
+    cmp dword [rsp+0x4C], 9
+    jne .auto_lrc_done
+    cmp dword [rsp+0x48], 140
+    jb .auto_lrc_done
+    lea rdx, [rel g_settings_buf]
+    mov eax, [rdx+136]
+    and eax, 1
+    mov [rel g_settings_auto_lrc], eax
+.auto_lrc_done:
+    lea rdx, [rel g_settings_buf]
     cmp dword [rsp+0x4C], 8
     jb .font_load_done
     cmp dword [rsp+0x48], 668
@@ -1280,7 +1318,7 @@ draw_set_head_controls:
     mov [rel g_set_head_density_rect+8], eax
     add edx, SET_HEAD_SEG_H
     mov [rel g_set_head_density_rect+12], edx
-    ; 修复 历史校验/历史回归：搜索过滤时头部控件与卡片一致，只绘制/响应匹配的控件
+    ; 修复 /R6：搜索过滤时头部控件与卡片一致，只绘制/响应匹配的控件
     cmp dword [rel g_search_len], 0
     je .draw_head_font
     test dword [rel g_set_search_head_mask], 1

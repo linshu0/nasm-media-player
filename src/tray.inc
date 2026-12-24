@@ -4,9 +4,13 @@
 section .bss
 g_nid           resb 1000
 g_tray_added    resd 1
+g_tray_version4 resd 1
 g_tray_sleep_text resb 256
 
 section .data
+; AppendMenuW rejects odd-address UT strings on Windows; every menu
+; label in this section is a WCHAR array and must stay 2-byte aligned.
+align 2
 s_tray_hide_title:
     dw 0x5A92, 0x4F53, 0x64AD, 0x653E, 0x5668, 0
 s_tray_hide_info:
@@ -34,6 +38,7 @@ section .text
 
 tray_init:
     sub rsp, 0x28
+    mov dword [rel g_tray_version4], 0
     lea rax, [rel g_nid]
     mov dword [rax], 976
     mov rcx, [rel g_hwnd]
@@ -61,6 +66,18 @@ tray_init:
     test eax, eax
     jz .done
     mov dword [rel g_tray_added], 1
+    ; 在图标加入后请求版本 4 通知格式。失败时保留 legacy 兼容路径。
+    mov dword [rel g_nid+816], NOTIFYICON_VERSION_4
+    mov ecx, NIM_SETVERSION
+    lea rdx, [rel g_nid]
+    call [__imp_Shell_NotifyIconW]
+    test eax, eax
+    jz .version_set_failed
+    mov dword [rel g_tray_version4], 1
+    jmp .done
+.version_set_failed:
+    ; union 同时承载旧版 uTimeout；协商失败时恢复 0，避免影响后续气泡提示。
+    mov dword [rel g_nid+816], 0
 .done:
     add rsp, 0x28
     ret
@@ -73,6 +90,8 @@ tray_shutdown:
     lea rdx, [rel g_nid]
     call [__imp_Shell_NotifyIconW]
     mov dword [rel g_tray_added], 0
+    mov dword [rel g_tray_version4], 0
+    mov dword [rel g_nid+816], 0
 .done:
     add rsp, 0x28
     ret
@@ -134,15 +153,100 @@ tray_cursor_ok:
     movzx eax, al
     ret
 
-; ecx = 托盘回调鼠标消息
+; 将 legacy lParam 与版本 4 的 lParam/通知码归一化。
+; ecx = wParam，edx = lParam；eax = 事件，r8d = 1 表示事件来自 lParam。
+; 高位残留不参与比较；若 lParam 不是已知事件，再兼容事件码放在 wParam 的调用方。
+tray_normalize_notification:
+    mov eax, edx
+    movzx eax, ax
+    cmp eax, WM_CONTEXTMENU
+    je .from_lparam
+    cmp eax, 0x0200
+    jb .check_nin
+    cmp eax, 0x020D
+    jbe .from_lparam
+.check_nin:
+    cmp eax, NIN_SELECT
+    jb .from_wparam
+    cmp eax, NIN_POPUPCLOSE
+    jbe .from_lparam
+.from_wparam:
+    mov eax, ecx
+    movzx eax, ax
+    xor r8d, r8d
+    cmp eax, WM_CONTEXTMENU
+    je .done
+    cmp eax, 0x0200
+    jb .wparam_nin
+    cmp eax, 0x020D
+    jbe .done
+.wparam_nin:
+    cmp eax, NIN_SELECT
+    jb .unknown
+    cmp eax, NIN_POPUPCLOSE
+    jbe .done
+.unknown:
+    xor eax, eax
+.done:
+    ret
+.from_lparam:
+    mov r8d, 1
+    ret
+
+; ecx = wParam，edx = lParam。只解释托盘回调，不创建窗口。
 tray_callback:
-    sub rsp, 0x58
-    cmp ecx, 0x0202
+    sub rsp, 0x38
+    mov [rsp+0x20], ecx
+    mov [rsp+0x28], edx
+    call tray_normalize_notification
+    cmp eax, WM_LBUTTONUP
     je .show
-    cmp ecx, 0x0203
+    cmp eax, WM_LBUTTONDBLCLK
     je .show
-    cmp ecx, 0x0205
+    cmp eax, NIN_SELECT
+    je .show
+    cmp eax, NIN_KEYSELECT
+    je .show
+    cmp eax, WM_RBUTTONUP
+    je .menu
+    cmp eax, WM_CONTEXTMENU
     jne .done
+.menu:
+    mov ecx, [rsp+0x20]
+    xor edx, edx
+    test r8d, r8d
+    jz .menu_at_cursor
+    cmp dword [rel g_tray_version4], 0
+    jne .menu_with_wparam_coords
+    cmp eax, WM_CONTEXTMENU
+    jne .menu_at_cursor
+.menu_with_wparam_coords:
+    mov edx, 1
+.menu_at_cursor:
+    call tray_popup_menu
+    jmp .done
+.show:
+    call tray_show_main
+.done:
+    add rsp, 0x38
+    ret
+
+; ecx = wParam 中打包的屏幕坐标，edx != 0 时使用它，否则查询光标。
+tray_popup_menu:
+    sub rsp, 0x78
+    mov [rsp+0x58], ecx
+    mov [rsp+0x60], edx
+    mov qword [rsp+0x38], 0
+    mov dword [rsp+0x64], 0
+    test edx, edx
+    jz .build_menu
+    movsx eax, word [rsp+0x58]
+    mov [rsp+0x38], eax
+    mov eax, [rsp+0x58]
+    sar eax, 16
+    mov [rsp+0x3C], eax
+    mov dword [rsp+0x64], 1
+.build_menu:
     call [__imp_CreatePopupMenu]
     test rax, rax
     jz .done
@@ -155,11 +259,15 @@ tray_callback:
     call [__imp_AppendMenuW]
     test eax, eax
     jz .destroy_menu
-    ; 睡眠定时子菜单：预置值只影响本次运行，状态行每次展开时按墙钟刷新。
-    call [__imp_CreatePopupMenu]
-    mov [rsp+0x40], rax
-    test rax, rax
-    jz .sleep_submenu_done
+    ; 睡眠定时使用顶层菜单组：状态行每次展开时按墙钟刷新，避免嵌套子菜单
+    ; 构建失败时连带整个右键菜单不可用。
+    mov rcx, [rsp+0x30]
+    mov edx, 0x800
+    xor r8d, r8d
+    xor r9d, r9d
+    call [__imp_AppendMenuW]
+    test eax, eax
+    jz .destroy_menu
     call [__imp_GetTickCount64]
     mov [rsp+0x48], rax
     call sleep_timer_get_mode
@@ -183,64 +291,55 @@ tray_callback:
     mov r8d, 128
     call [__imp_lstrcpynW]
 .sleep_status_ready:
-    mov rcx, [rsp+0x40]
+    mov rcx, [rsp+0x30]
     mov edx, 1
     xor r8d, r8d
     lea r9, [rel g_tray_sleep_text]
     call [__imp_AppendMenuW]
     test eax, eax
     jz .destroy_menu
-    mov rcx, [rsp+0x40]
+    mov rcx, [rsp+0x30]
     mov edx, 0x800
     xor r8d, r8d
     xor r9d, r9d
     call [__imp_AppendMenuW]
     test eax, eax
     jz .destroy_menu
-    mov rcx, [rsp+0x40]
+    mov rcx, [rsp+0x30]
     xor edx, edx
     mov r8d, CMD_SLEEP_CANCEL
     lea r9, [rel s_tray_sleep_cancel]
     call [__imp_AppendMenuW]
     test eax, eax
     jz .destroy_menu
-    mov rcx, [rsp+0x40]
+    mov rcx, [rsp+0x30]
     xor edx, edx
     mov r8d, CMD_SLEEP_15
     lea r9, [rel s_tray_sleep_15]
     call [__imp_AppendMenuW]
     test eax, eax
     jz .destroy_menu
-    mov rcx, [rsp+0x40]
+    mov rcx, [rsp+0x30]
     xor edx, edx
     mov r8d, CMD_SLEEP_30
     lea r9, [rel s_tray_sleep_30]
     call [__imp_AppendMenuW]
     test eax, eax
     jz .destroy_menu
-    mov rcx, [rsp+0x40]
+    mov rcx, [rsp+0x30]
     xor edx, edx
     mov r8d, CMD_SLEEP_60
     lea r9, [rel s_tray_sleep_60]
     call [__imp_AppendMenuW]
     test eax, eax
     jz .destroy_menu
-    mov rcx, [rsp+0x40]
+    mov rcx, [rsp+0x30]
     xor edx, edx
     mov r8d, CMD_SLEEP_TRACK_END
     lea r9, [rel s_tray_sleep_track_end]
     call [__imp_AppendMenuW]
     test eax, eax
     jz .destroy_menu
-    mov rcx, [rsp+0x30]
-    mov edx, 0x10
-    mov r8, [rsp+0x40]
-    lea r9, [rel s_tray_sleep_title]
-    call [__imp_AppendMenuW]
-    test eax, eax
-    jz .destroy_menu
-    mov qword [rsp+0x40], 0
-.sleep_submenu_done:
     mov rcx, [rsp+0x30]
     mov edx, 0x800
     xor r8d, r8d
@@ -283,17 +382,19 @@ tray_callback:
     call [__imp_AppendMenuW]
     test eax, eax
     jz .destroy_menu
-    mov qword [rsp+0x38], 0
+    cmp dword [rsp+0x64], 0
+    jne .coords_ready
     lea rcx, [rsp+0x38]
     call [__imp_GetCursorPos]
     mov ecx, eax
     call tray_cursor_ok
     test eax, eax
     jz .destroy_menu
+.coords_ready:
     mov rcx, [rel g_hwnd]
     call [__imp_SetForegroundWindow]
     mov rcx, [rsp+0x30]
-    xor edx, edx
+    mov edx, TPM_RIGHTBUTTON
     mov r8d, [rsp+0x38]
     mov r9d, [rsp+0x3C]
     mov rax, [rel g_hwnd]
@@ -314,8 +415,6 @@ tray_callback:
     mov rcx, [rsp+0x30]
     call [__imp_DestroyMenu]
     jmp .done
-.show:
-    call tray_show_main
 .done:
-    add rsp, 0x58
+    add rsp, 0x78
     ret
