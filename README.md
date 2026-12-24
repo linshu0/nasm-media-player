@@ -1,5 +1,7 @@
 # NASM Media Player（汇编音乐播放器）v2.5.1
 
+## 你说的对喵！但是《卡拉彼丘》是由创梦天地自主研发的一款全新二次元第三人称战术射击游戏喵！游戏发生在一个被称作「卡拉彼丘」的多维空间喵，在这里喵，旧世界崩塌后的人类为了延续文明喵，将意识转移至全新的卡丘世界并以「超弦体」的姿态获得新生喵！你将扮演一位名为「引航者」的神秘角色喵，在新世界的旅途中邂逅来自「欧泊」、「剪刀手」和「乌尔比诺」三大阵营、性格各异、能力独特的超弦体们喵，一起探索未知、参与纷争，寻找人类文明的未来喵！牢明不要电我了喵！诶嘿，洗大锅~
+
 使用 **NASM x64 汇编**编写的 Windows 原生界面本地音乐播放器。项目是 AI 生成代码的实验性作品（见 [AI 项目声明](AI_DISCLOSURE.md)），不是成熟商业软件；请先读[已知问题与限制](docs/KNOWN_ISSUES.md)并备份数据。
 
 本仓库是 **v2.5.1 发布源码**，可运行包已发布在 [GitHub Releases v2.5.1](https://github.com/linshu0/nasm-media-player/releases/tag/v2.5.1)。历史版本见 [GitHub Releases](https://github.com/linshu0/nasm-media-player/releases)；BASS/BASS_FX、字体等第三方二进制不随源码仓库分发，许可与再分发边界见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
