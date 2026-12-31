@@ -181,7 +181,7 @@ debug_dump_state:
     call file_state_count_state
     lea rdx, [rel g_state_buf]
     mov [rdx+448], eax
-    ;  synchronous import-task snapshot (hidden diagnostic export only).
+    ; synchronous import-task snapshot (hidden diagnostic export only).
     mov eax, [rel g_import_task_scanned]
     mov [rdx+452], eax
     mov eax, [rel g_import_task_imported]
@@ -206,6 +206,22 @@ debug_dump_state:
     test dword [rel g_import_task_flags], IMPORT_TASK_FLAG_CANCEL_REQUESTED
     setnz al
     mov [rdx+480], eax
+    ; B6：只读调试导出热键归属状态（生产构建不含本段）。
+    mov eax, [rel g_media_hotkeys_ok]
+    mov [rdx+484], eax
+    mov eax, [rel g_hotkey_ui_error]
+    mov [rdx+488], eax
+    mov eax, [rel g_hotkey_register_fail_code]
+    mov [rdx+492], eax
+    ; F1/E16-E20：拖动交互只读状态（生产构建不含本段）。
+    mov eax, [rel g_drag_reorder_ui]
+    mov [rdx+496], eax
+    mov eax, [rel g_drag_reorder_changed]
+    mov [rdx+500], eax
+    mov eax, [rel g_drag_reorder_insert]
+    mov [rdx+504], eax
+    mov eax, [rel g_drag_reorder_destination]
+    mov [rdx+508], eax
     mov eax, [rel g_stream_tempo]
     mov [rdx+432], eax
     cvttss2si eax, dword [rel g_stream_base_freq]

@@ -155,7 +155,7 @@ search_refresh:
     add rsp, 0x28
     ret
 
-; 输入一个 UT 字符；在不聚焦搜索框时忽略
+; 输入一个 UTF-16 字符；在不聚焦搜索框时忽略
 search_char:
     sub rsp, 0x28
     cmp dword [rel g_search_active], 0
@@ -170,7 +170,7 @@ search_char:
     jl .done
     cmp ecx, 127
     je .done
-    ; 修复 /：保证搜索框始终是合法 UT，不写入孤立代理项
+    ; 修复 F-10/F-07：保证搜索框始终是合法 UTF-16，不写入孤立代理项
     cmp ecx, 0xD800
     jb .char_regular
     cmp ecx, 0xDBFF
@@ -211,7 +211,7 @@ search_char:
     jz .done
     dec eax
     lea rdx, [rel g_search_text]
-    ; 修复 R5/：若删掉的是低位代理项且前一位是高位代理项，一次删除两个码元
+    ; 修复 R5/F-07：若删掉的是低位代理项且前一位是高位代理项，一次删除两个码元
     movzx ecx, word [rdx+rax*2]
     cmp ecx, 0xDC00
     jb .bs_cut
@@ -253,7 +253,7 @@ search_char:
     ret
 
 ; rcx=haystack, rdx=needle；返回 eax=1 表示包含
-; 修复 /：改用 CompareStringOrdinal(TRUE) 做 Unicode 序数不区分大小写匹配
+; 修复 F-11/F-07：改用 CompareStringOrdinal(TRUE) 做 Unicode 序数不区分大小写匹配
 wcs_contains_ci:
     push rbx
     push rsi
@@ -357,7 +357,7 @@ search_match_contains_ready:
     xor eax, eax
     ret
 
-; 每次过滤调用一次。rcx=原始 UT 查询，edx=g_search_len。
+; 每次过滤调用一次。rcx=原始 UTF-16 查询，edx=g_search_len。
 ; 大于原始缓冲容量的长度直接拒绝，且在读取源缓冲前完成检查。
 search_match_prepare_query:
     sub rsp, 0x48
@@ -545,7 +545,7 @@ search_paste:
     test eax, eax
     jz .finish
     add r8, 2
-    ; 修复 /：代理对必须成对粘贴，缓冲区上限处不切开代理对
+    ; 修复 F-10/F-07：代理对必须成对粘贴，缓冲区上限处不切开代理对
     cmp eax, 0xD800
     jb .paste_regular
     cmp eax, 0xDBFF
@@ -681,7 +681,7 @@ search_history_load:
     jbe .count_ok
     mov ecx, SEARCH_HISTORY_MAX
 .count_ok:
-    ; 修复 ：校验实际字节数覆盖 header + count×128，拒绝截断文件
+    ; 修复 F-22：校验实际字节数覆盖 header + count×128，拒绝截断文件
     mov edx, ecx
     shl edx, 7
     add edx, 16

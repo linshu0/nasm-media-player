@@ -19,7 +19,9 @@ Entry
   -> rebuild_view/layout_update/cover_dispose/invalidate_window -> UpdateWindow
   -> file_state_scan_request (reset generation + PostMessageW self-message)
   -> playlists_load -> history_load_file -> search_history_load
-  -> settings_restore_playback -> sleep_timer_reset -> timer_sync
+  -> settings_restore_playback
+  -> PostMessageW(WM_APP_IDENTITY_FLUSH) (derived sidecar flush; sync fallback if post fails)
+  -> sleep_timer_reset -> timer_sync
   -> GetMessageW/TranslateMessage/DispatchMessageW loop
 ```
 
@@ -31,6 +33,7 @@ WM_COMMAND -> handle_menu_command (features.inc)
 WM_PAINT   -> draw UI helpers -> draw_list_row -> view arrays + file state
 WM_APP_FILE_STATE_SCAN -> file_state_scan_step (8 slots)
                           -> PostMessageW next slice, or rebuild_view/invalidate_window
+WM_APP_IDENTITY_FLUSH  -> metadata/lyrics/settings_identity_flush (one-shot; same set as WM_DESTROY)
 WM_TIMER   -> on_timer_tick (single Timer owner) + on_timer work
 WM_HOTKEY  -> media_execute (features.inc)
 WM_APPCOMMAND -> record command; media_execute only for 11..14 when global hotkeys are not owned
@@ -74,7 +77,7 @@ playback_state.inc: intent / stream fact / reconciled BASS active -> g_playing p
 command/track_selected/timer -> bass_start_current* (extras.inc)
   -> bass_start_current_cycle
        -> bass_open_play_stream -> BASS_ChannelPlay
-       -> success: state mark -> playback_skip mark_success -> history_stats begin -> queue/history -> fade in
+       -> success: state mark -> feat07 mark_success -> history_stats begin -> queue/history -> fade in
        -> per-track failure: bass_playback_fail -> note_failure -> choose_next
        -> shared backend absent: bass_playback_fail -> abort_backend_unavailable
                                   -> stopped (no candidate walk)
@@ -83,14 +86,14 @@ command/track_selected/timer -> bass_start_current* (extras.inc)
 - `playback_state.inc` is the sole writer of playback intent, stream existence,
   backend activity and the legacy `g_playing` projection. `playback_state_read`
   is the common reader; Timer reconciles through `playback_state_reconcile`.
-  `playback_state.inc` records the full contract and residual
+  [PLAYBACK_STATE.md](PLAYBACK_STATE.md) records the full contract and residual
   hardware boundaries.
 - `extras.inc` owns real BASS calls, stream lifetime, error-code translation and
   player-bar feedback.
-- `playback_skip.inc` is a leaf decision module. It owns candidate snapshots,
+- `playback_guard_skip.inc` is a leaf decision module. It owns candidate snapshots,
   visited bits, bounded selection, per-track error counters and status text; it
   must not call BASS, write history, touch the filesystem or create windows.
-- `playback_skip_integration.inc` prepares candidate order from the current
+- `playback_guard_integration.inc` prepares candidate order from the current
   view/queue, records the manual/automatic feedback kind and applies the chosen
   slot. `bass_start_current_cycle` is the sole retry loop.
 - `audiofade.inc`, `effects.inc` implement fades/speed/EQ and are driven by
@@ -122,8 +125,8 @@ Do not add a second timer or high-frequency polling in feature modules.
   a forced kill between independent files is a documented non-atomic window.
 - `library_clear.inc` owns the rollbackable whole-library clear transaction;
   `track_identity_runtime.inc` exposes explicit clear prepare/commit/restore.
-  Commit, compensation, retry state and crash residuals are documented in the
-  source comments of `library_clear.inc` and `track_identity_runtime.inc`.
+  Commit, compensation, retry state and crash residuals are specified in
+  [`ARCH02_TRANSACTION.md`](ARCH02_TRANSACTION.md).
 - The "real path" used to open a file and the "identity comparison path" used
   for lookup/hash must not be conflated. File operations and saved library
   paths should preserve the selected spelling/case.
@@ -138,7 +141,16 @@ Do not add a second timer or high-frequency polling in feature modules.
   `import_task.inc` is the pure counters/cancel state; `import_progress_ui.inc`
   paints it and checks Esc at clean file boundaries. Cancellation never aborts
   an in-flight decode/save; committed files stay, unstarted files do not commit.
-- `m3u_core.inc` is pure in-memory parse/serialize with bounded sizes/UT
+- `playlist_import.inc` implements playlist-scoped import. When the current
+  view is a user playlist, the `CMD_OPEN` / `CMD_IMPORT_FOLDER` handlers (and
+  drag/drop) set `g_import_target_playlist`; files then go through
+  `playlist_import_batch_path` / `playlist_import_single_path`: library hits
+  are referenced via `playlist_import_add_to_target` (scan-before-capacity so
+  already-present tracks are not reported as full), new files are silently
+  imported and appended. `finish_playlist_import` saves, rebuilds the same
+  playlist view without switching view or starting playback, and shows one
+  playlist summary. Other views keep the original library import unchanged.
+- `m3u_core.inc` is pure in-memory parse/serialize with bounded sizes/UTF-16
   validation. `m3u_playlist.inc` resolves relative paths against the M3U file,
   maps entries to existing library slots only, rejects missing/unknown/over-
   capacity items as a whole and atomically commits playlist changes.
@@ -175,6 +187,16 @@ Do not add a second timer or high-frequency polling in feature modules.
   11–14 are still counted for diagnostics but are ignored by media dispatch;
   they are not executed a second time. When registration is not owned by this
   instance, the same values fall back to `media_execute`.
+- `assoc.inc` owns the optional "default music player" registration: it writes
+  ProgId / Applications / Capabilities / RegisteredApplications and per-format
+  OpenWithProgids under HKCU, then opens the system Default Apps settings page
+  for the app label (Windows 11 UCPD blocks direct `UserChoice` writes);
+  disabling removes only this app's entries.
+- Icon resources are `101` (light: white tile / black note) and `102` (dark:
+  dark tile / white note). `register_class` and `tray_init` choose the resource
+  from `g_theme_dark`; `theme_refresh_icons` (called at the end of
+  `theme_apply`) pushes `WM_SETICON` to the window and refreshes the tray icon
+  with `NIM_MODIFY` when the theme setting or system theme changes.
 
 ## Windows x64 calling contract
 

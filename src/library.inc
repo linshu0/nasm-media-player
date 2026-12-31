@@ -52,7 +52,7 @@ save_library:
     add rsp, 0x28
     ret
 
-; 不显示错误窗口的曲库写入核心。  把它放在身份册之后；
+; 不显示错误窗口的曲库写入核心。P1 把它放在身份册之后；
 ; 失败时由调用者恢复内存和身份册，不能直接退出而留下半个事务。
 save_library_no_notify:
     push rdi
@@ -147,7 +147,7 @@ load_library:
     mov [rsp+0x44], eax
     mov rcx, [rsp+0x38]
     call [__imp_CloseHandle]
-    ; 修复 ：ReadFile 失败或 UT 字节数为奇数时拒绝解析
+    ; 修复 F-15：ReadFile 失败或 UTF-16 字节数为奇数时拒绝解析
     cmp dword [rsp+0x44], 0
     je .load_fail
     mov eax, [rsp+0x40]
@@ -244,6 +244,11 @@ process_import_selection:
     cmp word [r9], 0
     jne .batch
     lea rcx, [rel g_open_path]
+    cmp dword [rel g_import_target_playlist], 0
+    jl .single_library
+    call playlist_import_single_path
+    jmp .done
+.single_library:
     call import_audio_path
     jmp .done
 .batch:
@@ -278,6 +283,10 @@ process_import_selection:
     call import_result_reset_batch
     call import_progress_ui_begin
     mov dword [rel g_import_silent], 1
+    cmp dword [rel g_import_target_playlist], 0
+    jl .batch_no_pl_reset
+    call playlist_import_reset_counts
+.batch_no_pl_reset:
 .batch_loop:
     call import_progress_ui_poll_cancel
     call import_task_should_cancel
@@ -297,6 +306,12 @@ process_import_selection:
     test eax, eax
     jz .batch_path_failed
     lea rcx, [rel g_batch_full_path]
+    cmp dword [rel g_import_target_playlist], 0
+    jl .batch_import_library
+    call playlist_import_batch_path
+    mov r9, [rsp+0x28]
+    jmp .advance_name
+.batch_import_library:
     call import_batch_audio_path
     mov r9, [rsp+0x28]
     jmp .advance_name
@@ -314,6 +329,11 @@ process_import_selection:
     jmp .batch_loop
 .batch_done:
     mov ecx, [rsp+0x30]
+    cmp dword [rel g_import_target_playlist], 0
+    jl .batch_finish_library
+    call finish_playlist_import
+    jmp .done
+.batch_finish_library:
     call finish_batch_import
 .done:
     add rsp, 0x68
@@ -360,7 +380,7 @@ identity_capacity_feedback_batch_kind:
     ret
 
 ; 批尾统一汇总已经包含身份册容量文本。此钩子只清理计数，保留原有
-;  调用边界，不再创建第二个对话框。
+; 调用边界，不再创建第二个对话框。
 identity_capacity_feedback_show_batch:
     call identity_capacity_feedback_clear_batch
     ret
@@ -417,7 +437,7 @@ finish_batch_import:
     add rsp, 0x38
     ret
 
-; rcx, rdx = UT 路径；忽略 / 与 \ 及 ASCII 大小写比较，相等返回 1
+; rcx, rdx = UTF-16 路径；忽略 / 与 \ 及 ASCII 大小写比较，相等返回 1
 paths_equal_w:
     mov r8d, MEDIA_PATH_MAX_CONTENT_CHARS
     jmp media_path_compare_bounded

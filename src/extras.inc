@@ -130,7 +130,7 @@ bass_get_proc:
 
 bass_init:
     sub rsp, 0x48
-    ; 修复 ：阶段化初始化并记录失败阶段/缺失导出，失败时完整回滚
+    ; 修复 F-18：阶段化初始化并记录失败阶段/缺失导出，失败时完整回滚
     xor ecx, ecx
     call playback_state_set_backend
     mov qword [rel g_bass_hmod], 0
@@ -427,13 +427,13 @@ bass_start_current:
     sub rsp, 0x28
     mov ecx, PLAYBACK_INTENT_PLAY
     call playback_state_set_intent
-    mov ecx, PLAYBACK_SKIP_FEEDBACK_MANUAL
+    mov ecx, F07_FEEDBACK_MANUAL
     cmp dword [rel g_bass_start_auto_request], 0
     je .kind_ready
     mov dword [rel g_bass_start_auto_request], 0
     xor ecx, ecx
 .kind_ready:
-    call playback_skip_integration_prepare
+    call playback_guard_integration_prepare
     call bass_start_current_cycle
     add rsp, 0x28
     ret
@@ -444,14 +444,14 @@ bass_start_current_automatic:
     sub rsp, 0x28
     mov ecx, PLAYBACK_INTENT_PLAY
     call playback_state_set_intent
-    mov ecx, PLAYBACK_SKIP_FEEDBACK_AUTOMATIC
-    call playback_skip_integration_prepare
+    mov ecx, F07_FEEDBACK_AUTOMATIC
+    call playback_guard_integration_prepare
     call bass_start_current_cycle
     add rsp, 0x28
     ret
 
-; Map BASS_ErrorGetCode into the small  enum.  Open failures also refresh
-;  file state so a missing path is distinguishable from an unreadable or
+; Map BASS_ErrorGetCode into the small enum. Open failures also refresh
+; file state so a missing path is distinguishable from an unreadable or
 ; decoder-rejected existing file.  edx=0 open, edx=1 ChannelPlay.
 bass_playback_error_code:
     sub rsp, 0x38
@@ -469,21 +469,21 @@ bass_playback_error_code:
     call file_state_refresh_slot
     cmp eax, FILE_STATE_MISSING
     jne .native
-    mov eax, PLAYBACK_SKIP_ERROR_FILE_MISSING
+    mov eax, F07_ERROR_FILE_MISSING
     jmp .done
 .native:
     mov ecx, [rsp+0x24]
     mov edx, [rsp+0x20]
-    call playback_skip_error_from_bass
+    call playback_guard_error_from_bass
     jmp .done
 .unknown:
-    mov eax, PLAYBACK_SKIP_ERROR_UNKNOWN
+    mov eax, F07_ERROR_UNKNOWN
 .done:
     add rsp, 0x38
     ret
 
 ; The sole real open/ChannelPlay attempt loop.  The cycle must already be
-; prepared by bass_start_current*, or by playback_skip_integration_recover after a
+; prepared by bass_start_current*, or by playback_guard_integration_recover after a
 ; resume-time failure.  It returns only after a real success or bounded stop.
 bass_start_current_cycle:
     sub rsp, 0x38
@@ -524,7 +524,7 @@ bass_start_current_cycle:
     ; Success is the first point at which the history list and statistics may
     ; change.  Failed candidates above never reach these calls.
     mov ecx, [rel g_current]
-    call playback_skip_mark_success
+    call playback_guard_skip_mark_success
     call history_stats_integration_begin_current
     mov ecx, [rel g_current]
     call queue_add_track
@@ -539,10 +539,10 @@ bass_start_current_cycle:
     ; Roll back once, record the current failure, and stop the cycle here.
     call bass_playback_fail
     mov ecx, [rel g_current]
-    call playback_skip_abort_backend_unavailable
+    call playback_guard_skip_abort_backend_unavailable
     jmp .stopped
 .path_missing:
-    mov dword [rsp+0x20], PLAYBACK_SKIP_ERROR_FILE_MISSING
+    mov dword [rsp+0x20], F07_ERROR_FILE_MISSING
     jmp .recover
 .open_failed:
     xor edx, edx
@@ -557,8 +557,8 @@ bass_start_current_cycle:
     call bass_playback_fail
     mov ecx, [rel g_current]
     mov edx, [rsp+0x20]
-    call playback_skip_note_failure
-    call playback_skip_choose_next
+    call playback_guard_skip_note_failure
+    call playback_guard_skip_choose_next
     test eax, eax
     js .stopped
     mov [rel g_current], eax
@@ -633,11 +633,11 @@ bass_apply_playing:
     ; Explicit play/pause also treats a missing backend as a global stop, not
     ; as a reason to try every candidate.  Prepare only records the manual
     ; feedback kind/candidate snapshot; no candidate is attempted afterward.
-    mov ecx, PLAYBACK_SKIP_FEEDBACK_MANUAL
-    call playback_skip_integration_prepare
+    mov ecx, F07_FEEDBACK_MANUAL
+    call playback_guard_integration_prepare
     call bass_playback_fail
     mov ecx, [rel g_current]
-    call playback_skip_abort_backend_unavailable
+    call playback_guard_skip_abort_backend_unavailable
     xor eax, eax
     jmp .done
 .play_failed:
@@ -647,8 +647,8 @@ bass_apply_playing:
 .recover:
     call bass_playback_fail
     mov ecx, [rsp+0x20]
-    mov edx, PLAYBACK_SKIP_FEEDBACK_MANUAL
-    call playback_skip_integration_recover
+    mov edx, F07_FEEDBACK_MANUAL
+    call playback_guard_integration_recover
 .done:
     add rsp, 0x28
     ret
@@ -666,7 +666,7 @@ track_selected:
     ret
 
 ; rcx=源路径, rdx=目标标题, r8d=目标 WCHAR 容量（含 NUL）。文件名是显示字段，
-; 超长时保留完整 UT 前缀并返回 TAG_CONVERT_TRUNCATED，禁止写越界。
+; 超长时保留完整 UTF-16 前缀并返回 TAG_CONVERT_TRUNCATED，禁止写越界。
 copy_basename:
     test rdx, rdx
     jz .bad_argument
@@ -695,9 +695,33 @@ copy_basename:
     jmp .scan
 .copy:
     mov r8, r11                   ; 扫描结束 R8 指向 NUL，必须回到文件名起点再复制
+    ; 显示标题只取文件名主干：去掉最后一个 '.' 起的扩展名（如 .wav/.FLAC）。
+    ; 首个字符就是 '.' 的隐藏文件保留原名；无扩展名时按整段复制。
+    mov rdx, r8                   ; rdx = 扫描指针
+.find_end:
+    cmp word [rdx], 0
+    je .end_found
+    add rdx, 2
+    jmp .find_end
+.end_found:
+    mov rcx, rdx                  ; rcx = 扩展名截断位置（默认 NUL）
+.find_dot:
+    cmp rdx, r8
+    jbe .dot_done
+    sub rdx, 2
+    cmp word [rdx], '.'
+    jne .find_dot
+    cmp rdx, r8
+    je .dot_done                  ; 首字符 '.' 不算扩展名
+    mov rcx, rdx
+.dot_done:
+    mov rdx, rcx                  ; rdx = 复制上限
     xor eax, eax
 .loop:
-    movzx r11d, word [r8+rax*2]
+    lea rcx, [r8+rax*2]
+    cmp rcx, rdx
+    jae .finished
+    movzx r11d, word [rcx]
     test r11d, r11d
     jz .finished
     mov ecx, r10d
@@ -881,7 +905,7 @@ drag_query_result_valid:
 
 ; rcx=NUL-terminated audio path.  Track one synchronous batch-file attempt.
 ; import_audio_path owns the detailed outcome; this wrapper maps it into the
-; unchanged  0/1/2/3 result and aggregate counters.
+; unchanged 0/1/2/3 result and aggregate counters.
 import_batch_audio_path:
     sub rsp, 0x48
     mov [rsp+0x20], rcx
@@ -946,6 +970,11 @@ handle_dropfiles:
     call import_result_reset_batch
     call import_progress_ui_begin
     mov dword [rel g_import_silent], 1
+    call playlist_import_enter_from_view
+    cmp dword [rel g_import_target_playlist], 0
+    jl .no_pl_reset
+    call playlist_import_reset_counts
+.no_pl_reset:
     mov dword [rsp+0x28], 0
 .loop:
     call import_progress_ui_poll_cancel
@@ -980,6 +1009,11 @@ handle_dropfiles:
     jmp .next
 .file:
     lea rcx, [rel g_open_path]
+    cmp dword [rel g_import_target_playlist], 0
+    jl .file_library
+    call playlist_import_batch_path
+    jmp .next
+.file_library:
     call import_batch_audio_path
 .next:
     inc dword [rsp+0x28]
@@ -988,7 +1022,14 @@ handle_dropfiles:
     mov rcx, [rsp+0x30]
     call [__imp_DragFinish]
     mov ecx, [rsp+0x20]
+    cmp dword [rel g_import_target_playlist], 0
+    jl .finish_library
+    call finish_playlist_import
+    call playlist_import_leave
+    jmp .done
+.finish_library:
     call finish_batch_import
+    call playlist_import_leave
     jmp .done
 .finish_no:
     mov rcx, [rsp+0x30]
@@ -1037,7 +1078,7 @@ import_audio_path:
     mov [rsp+0x78], eax
     jmp .manual_result
 .path_ok:
-    ;  集成修复：RCX 是 Win64 易失参数，上面的检查调用不保证保留它。
+    ; F-19 集成修复：RCX 是 Win64 易失参数，上面的检查调用不保证保留它。
     mov rcx, [rsp+0x28]
     call find_track_by_path
     cmp eax, 0
@@ -1056,6 +1097,10 @@ import_audio_path:
 .check_bass:
     cmp dword [rel g_bass_ok], 0
     jne .do_import
+    ; 缺 BASS 时启动载入必须保留已有曲库行（占位，路径与稳定 ID 不变），
+    ; 否则 load_library 末尾的 save_library 会把 library.dat 覆写为空。
+    cmp dword [rel g_library_load_preserve], 0
+    jne .placeholder_track
     mov dword [rsp+0x78], IMPORT_RESULT_BASS_UNAVAILABLE
     jmp .manual_result
 .do_import:
@@ -1350,8 +1395,8 @@ import_audio_path:
     ; then use the same bounded recovery as any explicit playback request.
     call bass_playback_fail
     mov ecx, [rsp+0x74]
-    mov edx, PLAYBACK_SKIP_FEEDBACK_MANUAL
-    call playback_skip_integration_recover
+    mov edx, F07_FEEDBACK_MANUAL
+    call playback_guard_integration_recover
     call save_library
     call invalidate_window
 .show_import_capacity_feedback:
@@ -1361,7 +1406,7 @@ import_audio_path:
     call identity_capacity_feedback_show_import
     jmp .return_result
 .stored_path_fail:
-    ; 正常已在打开流前由有界 UT 路径检查拒绝；仍检查复制结果，
+    ; 正常已在打开流前由有界 UTF-16 路径检查拒绝；仍检查复制结果，
     ; 防止未来调用点变更后保留无路径曲目或泄漏临时流。
     mov ecx, [rsp+0x30]
     call [rel g_pBASS_StreamFree]

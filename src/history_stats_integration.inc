@@ -1,4 +1,4 @@
-; Thin  production glue. All statistics and persistence decisions stay in
+; Thin production glue. All statistics and persistence decisions stay in
 ; history_stats.inc/history_stats_store.inc; this file supplies application
 ; paths, stable IDs, monotonic time and playback lifecycle calls.
 
@@ -64,7 +64,7 @@ history_stats_integration_init:
     add rsp, 0x28
     ret
 
-; Stable  identity when available. A high-bit slot token is a
+; Stable identity when available. A high-bit slot token is a
 ; deterministic fallback for legacy/unassigned rows and cannot collide with the
 ; positive identity book IDs.
 history_stats_integration_current_track_id:

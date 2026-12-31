@@ -1,4 +1,4 @@
-;  playback state contract.
+; playback state contract.
 ;
 ; The three independent facts are:
 ;   g_play_intent       - the user/command currently wants playback;
@@ -188,7 +188,7 @@ playback_state_needs_reconcile:
     xor eax, eax
     ret
 
-; Transaction restore path for  .  ecx=intent, edx=active,
+; Transaction restore path for P3. ecx=intent, edx=active,
 ; r8d=stream.  BASS itself is untouched while rolling back memory state.
 playback_state_restore:
     mov [rel g_play_intent], ecx

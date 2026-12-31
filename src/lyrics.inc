@@ -1,5 +1,5 @@
 ; ============================================================
-; 歌词：lyrics.dat (UT LRC 文本) + 当前曲目解析缓存
+; 歌词：lyrics.dat (UTF-16 LRC 文本) + 当前曲目解析缓存
 ; ============================================================
 ; 4096 字节是既有 lyrics.dat 每曲槽位；256 WCHAR 是运行期显示行容量。
 LYRIC_RAW_BYTES     equ LYRIC_PERSISTENT_SLOT_BYTES
@@ -8,8 +8,8 @@ LYRIC_TOTAL_BYTES   equ 16 + MAX_TRACKS*LYRIC_RAW_BYTES
 LYRIC_MAX_LINES     equ 64
 LYRIC_LINE_CHARS    equ LYRIC_DISPLAY_LINE_CAPACITY_CHARS
 LYRIC_LINE_STRIDE   equ 512
-; 外部 LRC 只在内存中读取；单文件硬上限，避免坏文件耗尽进程地址空间。
-LRC_FILE_MAX_BYTES  equ 1048576
+; 外部 LRC 只在内存中读取；单文件硬上限 256 KiB，避免坏文件长期占用大块常驻缓冲。
+LRC_FILE_MAX_BYTES  equ 262144
 LRC_WIDE_CAPACITY   equ LRC_FILE_MAX_BYTES+2
 
 ; 稳定归属侧存是歌词补充索引；旧 v3 文件仍是唯一歌词载荷。
@@ -25,9 +25,11 @@ g_lrc_dirty         resd 1
 g_lrc_source        resd 1              ; 0=空，1=持久歌词，2=外部同名 LRC
 g_lrc_file_path     resb MEDIA_PATH_CAPACITY_CHARS*2
 g_lrc_cache_path    resb MEDIA_PATH_CAPACITY_CHARS*2
+; g_lrc_wide 同时是唯一的 UTF-16 工作缓冲与外部同名 LRC 的显示缓存：
+; 外部加载后直到缓存失效前不得被其它路径改写（持久歌词导出只在该来源下
+; 写入本缓冲，且导出结束即失效缓存；手工导入读取后无论成败也会失效缓存）。
 g_lrc_file_buf      resb LRC_FILE_MAX_BYTES
 g_lrc_wide          resb LRC_WIDE_CAPACITY*2
-g_lrc_external_buf  resb LRC_WIDE_CAPACITY*2
 g_lrc_export_buf    resb (LRC_WIDE_CAPACITY*3)+4
 g_lrc_import_backup resb LYRIC_RAW_BYTES
 g_lrc_import_header_backup resb 16
@@ -86,23 +88,6 @@ lyrics_cache_invalidate:
     mov dword [rel g_lrc_loaded], -1
     mov dword [rel g_lrc_dirty], 1
     mov dword [rel g_lrc_source], 0
-    ret
-
-; rcx=源、rdx=目标；复制以 NUL 结尾的完整 UT 段（含终止符）。
-lyrics_copy_wide_buffer:
-    push rdi
-    push rsi
-    mov rsi, rcx
-    mov rdi, rdx
-.loop:
-    mov ax, [rsi]
-    mov [rdi], ax
-    add rsi, 2
-    add rdi, 2
-    test ax, ax
-    jnz .loop
-    pop rsi
-    pop rdi
     ret
 
 ; ecx=曲目槽。把真实曲目路径改成同目录同基本名的 .lrc 路径。
@@ -175,7 +160,7 @@ lyrics_build_external_path:
     ret
 
 ; rcx=完整 LRC 路径。完整读入后按 BOM 选择已有标签文本转换器：
-; UT 无 BOM、UT BOM、UTLE BOM。成功时 g_lrc_wide 已带 NUL。
+; UTF-8 无 BOM、UTF-8 BOM、UTF-16LE BOM。成功时 g_lrc_wide 已带 NUL。
 ; eax=0 成功；1 缺失/打开失败；2 I/O/短读；3 超长；4 非法编码；5 空文件。
 lyrics_read_lrc_file:
     sub rsp, 0x78
@@ -293,7 +278,7 @@ lyrics_read_lrc_file:
     add rsp, 0x78
     ret
 
-; rcx=已转换且以 NUL 终止的 UTLE LRC，edx=曲目时长（0.1 秒）。
+; rcx=已转换且以 NUL 终止的 UTF-16LE LRC，edx=曲目时长（0.1 秒）。
 ; 先严格检查时间标签语法，再复用 lrc_parse 做排序、逐字/逐行文本保留。
 ; 返回 1 时解析缓存由本次内容产生；返回 0 时 g_lrc_count 清为 0。
 lyrics_validate_lrc:
@@ -635,7 +620,7 @@ lyrics_load:
     jz .close_invalid
     mov rcx, [rsp+0x40]
     call [__imp_CloseHandle]
-    ; 修复 ：v2 必须覆盖 44×4096 字节记录区
+    ; 修复 F-22：v2 必须覆盖 44×4096 字节记录区
     cmp dword [rsp+0x48], LEGACY_MAX_TRACKS*LYRIC_RAW_BYTES
     jb .invalid_closed
     ; v2 -> v3：旧 44 条记录中导入曲目位于 12..43，前移到 0..31，尾部清零
@@ -675,7 +660,7 @@ lyrics_load:
     jz .close_invalid
     mov rcx, [rsp+0x40]
     call [__imp_CloseHandle]
-    ; 修复 ：v3 必须覆盖完整 256×4096 字节记录区
+    ; 修复 F-22：v3 必须覆盖完整 256×4096 字节记录区
     cmp dword [rsp+0x48], LYRIC_TOTAL_BYTES-16
     jb .invalid_closed
     mov dword [rsp+0x60], 1
@@ -723,7 +708,7 @@ lyrics_save:
     add rsp, 0x28
     ret
 
-;   事务入口；旧 DAT 成功后仍会尝试稳定归属侧存并公布其结果。
+; P2 事务入口；旧 DAT 成功后仍会尝试稳定归属侧存并公布其结果。
 lyrics_save_no_notify:
     sub rsp, 0x28
     call lyrics_save_core
@@ -759,7 +744,7 @@ lyrics_save_core:
     add rsp, 0x68
     ret
 
-; 清空导入曲目槽位的原始歌词记录并持久化（修复 R1/）
+; 清空导入曲目槽位的原始歌词记录并持久化（修复 R1/F-06）
 lyrics_clear_imported:
     push rdi
     sub rsp, 0x30
@@ -1143,7 +1128,7 @@ lyrics_prepare_current:
     jne .reparse
     cmp dword [rel g_lrc_dirty], 0
     jne .reparse
-    ; 同一槽也可能因 Relink 或  压缩而换了真实路径；路径参与缓存键。
+    ; 同一槽也可能因 Relink 或 压缩而换了真实路径；路径参与缓存键。
     lea rcx, [rel g_lrc_cache_path]
     mov rdx, [rsp+0x28]
     call [__imp_lstrcmpiW]
@@ -1184,9 +1169,7 @@ lyrics_prepare_current:
     call lyrics_load_external_for_track
     test eax, eax
     jnz .external_failed
-    lea rcx, [rel g_lrc_wide]
-    lea rdx, [rel g_lrc_external_buf]
-    call lyrics_copy_wide_buffer
+    ; 外部内容已完整留在 g_lrc_wide，作为本次显示/导出的缓存，直到缓存失效。
     mov dword [rel g_lrc_source], 2
     mov dword [rel g_lrc_custom], 1
     jmp .done
@@ -1379,8 +1362,8 @@ lyrics_import_restore_record:
     ret
 
 ; ecx=曲目槽。持久槽非空时优先；持久为空时重新读取并验证同名 LRC。
-; 成功后 g_lrc_export_buf 为带 UT BOM 的完整内容，g_lrc_export_len 为字节数。
-; 返回 0 成功、1 无歌词、2 外部缺失/损坏/非法、3 UT 输出容量失败。
+; 成功后 g_lrc_export_buf 为带 UTF-8 BOM 的完整内容，g_lrc_export_len 为字节数。
+; 返回 0 成功、1 无歌词、2 外部缺失/损坏/非法、3 UTF-8 输出容量失败。
 lyrics_export_build:
     push rbp
     push r14
@@ -1397,7 +1380,7 @@ lyrics_export_build:
     call lyrics_raw_for_index
     cmp word [rax], 0
     je .external
-    ; 用成熟 UT 转换器同步完成代理项配对验证。
+    ; 用成熟 UTF-16 转换器同步完成代理项配对验证。
     mov rcx, rax
     mov edx, LYRIC_RAW_BYTES
     lea r8, [rel g_lrc_wide]
@@ -1426,9 +1409,7 @@ lyrics_export_build:
     call [__imp_lstrcmpiW]
     test eax, eax
     jnz .no_lyrics
-    lea rcx, [rel g_lrc_external_buf]
-    lea rdx, [rel g_lrc_wide]
-    call lyrics_copy_wide_buffer
+    ; 外部来源：g_lrc_wide 仍是加载时校验过的同一份缓存文本，直接编码。
 .encode:
     lea rcx, [rel g_lrc_wide]
     cmp word [rcx], 0
@@ -1621,7 +1602,7 @@ lyrics_ui_import_ctx:
     pop rdi
     ret
 
-; 导出当前曲目选择：持久优先，持久为空则外部同名 LRC。完整 UT BOM
+; 导出当前曲目选择：持久优先，持久为空则外部同名 LRC。完整 UTF-8 BOM
 ; 内容先构造成功，再打开保存框；建议名使用唯一安全名，空歌词不创建文件。
 lyrics_ui_export_ctx:
     push rdi

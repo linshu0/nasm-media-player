@@ -41,7 +41,7 @@ s_import_result_unknown:       dw 0x5BFC,0x5165,0x5931,0x8D25,0xFF08,0x672A,0x77
 
 section .text
 
-; ecx = IMPORT_RESULT_*. Return fixed UT text, never a path or media data.
+; ecx = IMPORT_RESULT_*. Return fixed UTF-16 text, never a path or media data.
 import_feedback_message:
     cmp ecx, IMPORT_RESULT_SUCCESS
     je .success
@@ -125,12 +125,12 @@ import_feedback_show_manual:
     add rsp, 0x38
     ret
 
-; Called once from finish_batch_import after import_task_finish.  's
+; Called once from finish_batch_import after import_task_finish. 's
 ; identity-capacity message is appended to this same dialog before the old
 ; cleanup hook clears its counters.
 import_feedback_show_batch:
     sub rsp, 0xA8
-    lea rcx, [rsp+0x20]             ; 32-byte  snapshot
+    lea rcx, [rsp+0x20] ; 32-byte snapshot
     call import_task_snapshot
 
     mov eax, [rsp+0x20+IMPORT_TASK_SNAPSHOT_IMPORTED]

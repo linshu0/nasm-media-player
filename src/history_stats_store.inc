@@ -1,4 +1,4 @@
-;  playback-session and fixed-frame persistence adapter.
+; playback-session and fixed-frame persistence adapter.
 ; The pure statistics model remains in history_stats.inc. This module owns only
 ; session timing, UTC timestamps, the 8232-byte v1 file and failure state.
 
@@ -142,7 +142,7 @@ history_stats_store_reset_runtime:
     add rsp, 0x28
     ret
 
-; rcx=UT absolute or current-directory-relative path. Copies without truncation.
+; rcx=UTF-16 absolute or current-directory-relative path. Copies without truncation.
 history_stats_store_set_path:
     sub rsp, 0x28
     test rcx, rcx

@@ -165,7 +165,7 @@ file_state_scan_cancel:
     mov dword [rel file_state_scan_limit], 0
     ret
 
-; rcx=null-terminated UT path. Returns a state without changing any slot.
+; rcx=null-terminated UTF-16 path. Returns a state without changing any slot.
 ; NULL/empty => UNKNOWN. Existing file => AVAILABLE. Existing directory or a
 ; definite device/share failure => UNAVAILABLE. Definite access errors =>
 ; PERMISSION_DENIED. Unrecognized failures stay UNKNOWN rather than claiming

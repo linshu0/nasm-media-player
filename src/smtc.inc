@@ -106,7 +106,7 @@ smtc_handler_invoke:
     ret
 
 smtc_put_string:
-    ; rcx=interface, edx=vtable slot, r8=UT string (0 => empty)
+    ; rcx=interface, edx=vtable slot, r8=UTF-16 string (0 => empty)
     sub rsp, 0x78
     mov [rsp+0x40], rcx
     mov [rsp+0x48], edx
@@ -319,11 +319,11 @@ smtc_init:
     sub rsp, 0x98
     cmp dword [rel g_smtc_inited], 0
     jne .done
-    ; 修复 ：局部接口指针先清零，失败出口统一逆序释放
+    ; 修复 F-14：局部接口指针先清零，失败出口统一逆序释放
     mov qword [rsp+0x48], 0
     mov qword [rsp+0x50], 0
     mov qword [rsp+0x58], 0
-    ; 修复 ：主 UI 线程统一 STA（RO_INIT_SINGLETHREADED=0），
+    ; 修复 F-15：主 UI 线程统一 STA（RO_INIT_SINGLETHREADED=0），
     ; 与 Shell 文件夹选择器要求的 COINIT_APARTMENTTHREADED 一致
     xor ecx, ecx
     call [__imp_RoInitialize]
@@ -427,7 +427,7 @@ smtc_init:
     call smtc_update_status
     jmp .done
 .fail_ro:
-    ; 修复 ：按取得顺序的逆序释放局部接口（controls → interop → activation factory）
+    ; 修复 F-14：按取得顺序的逆序释放局部接口（controls → interop → activation factory）
     mov rcx, [rsp+0x58]
     test rcx, rcx
     jz .fail_interop

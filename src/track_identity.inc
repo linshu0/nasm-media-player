@@ -1,5 +1,5 @@
 ; ============================================================
-;  阶段 1：独立稳定曲目身份册核心（v1；阶段2增补活动清库接口）
+; F-11 阶段 1：独立稳定曲目身份册核心（v1；阶段2增补活动清库接口）
 ;
 ; 本模块不接管 g_tracks、队列/历史/歌单/元数据/歌词或现有 DAT。
 ; 调用者提供 TRACK_IDENTITY_FILE_SIZE 字节的可写册内存；内存布局与
@@ -136,7 +136,7 @@ identity_same_file_w:
     pop rbx
     ret
 
-; rcx=输入 UT 路径，rdx=hash 输出，r8d=长度输出，r9d=要求已是规范形式
+; rcx=输入 UTF-16 路径，rdx=hash 输出，r8d=长度输出，r9d=要求已是规范形式
 ; 返回 OK；空、超 519 字符或非规范形式返回 INVALID。
 identity_canonical_hash:
     push rbx
@@ -1003,7 +1003,7 @@ identity_find_path:
     pop rbx
     ret
 
-; rcx=册，rdx=ID，r8=输出 UT 路径，r9d=输出容量（含终止符）。
+; rcx=册，rdx=ID，r8=输出 UTF-16 路径，r9d=输出容量（含终止符）。
 identity_get_path:
     push rbx
     push rsi

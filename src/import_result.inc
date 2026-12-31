@@ -3,7 +3,7 @@
 ; ============================================================
 ; These values are the return contract of import_audio_path.  They do not
 ; replace the older IMPORT_TASK_RESULT_* values returned by the tracked batch
-; wrapper, which remain 0/1/2/3 for  compatibility.
+; wrapper, which remain 0/1/2/3 for compatibility.
 
 IMPORT_RESULT_SUCCESS            equ 0
 IMPORT_RESULT_DUPLICATE          equ 1
@@ -104,7 +104,7 @@ import_result_from_bass_open:
     mov eax, IMPORT_RESULT_FILE_UNREADABLE
     ret
 
-; Batch counters are separate from 's unchanged 32-byte snapshot.  The
+; Batch counters are separate from 's unchanged 32-byte snapshot. The
 ; caller resets them at the same boundary as import_task_reset.
 import_result_reset_batch:
     mov dword [rel g_import_result_last], IMPORT_RESULT_UNKNOWN

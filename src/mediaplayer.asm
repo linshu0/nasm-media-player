@@ -1,5 +1,5 @@
 ; ============================================================
-; 媒体播放器 · 纯 NASM x64 / Win32 原生界面
+; 音乐播放器 · 纯 NASM x64 / Win32 原生界面
 ; M0：自定义标题栏、系统主题、HarmonyOS 字体、Fluent 图标
 ; 仅使用 Windows 系统库，不依赖 .NET / WinUI 运行时
 ; ============================================================
@@ -89,6 +89,7 @@ IMPORT TrackMouseEvent
 IMPORT SetTimer
 IMPORT KillTimer
 IMPORT PostMessageW
+IMPORT SendMessageW
 IMPORT SetFocus
 IMPORT OpenClipboard
 IMPORT GetClipboardData
@@ -173,6 +174,8 @@ IMPORT GetCursorPos
 IMPORT SHBrowseForFolderW
 IMPORT SHGetPathFromIDListW
 IMPORT Shell_NotifyIconW
+IMPORT SHChangeNotify
+IMPORT ShellExecuteW
 IMPORT CreateStreamOnHGlobal
 IMPORT SHCreateMemStream
 IMPORT CoTaskMemFree
@@ -182,6 +185,11 @@ IMPORT CoUninitialize
 IMPORT RegOpenKeyExW
 IMPORT RegQueryValueExW
 IMPORT RegCloseKey
+IMPORT RegCreateKeyExW
+IMPORT RegSetValueExW
+IMPORT RegDeleteValueW
+IMPORT RegDeleteKeyW
+IMPORT RegRenameKey
 ; dwmapi
 IMPORT DwmSetWindowAttribute
 ; gdiplus
@@ -247,6 +255,7 @@ WM_LBUTTONDBLCLK equ 0x0203
 WM_RBUTTONUP    equ 0x0205
 WM_TIMER        equ 0x0113
 WM_SETTINGCHANGE equ 0x001A
+WM_SETICON       equ 0x0080
 WM_KEYDOWN      equ 0x0100
 WM_SYSKEYDOWN   equ 0x0104
 VK_RETURN       equ 0x0D
@@ -271,6 +280,7 @@ WM_IME_COMPOSITION      equ 0x010F
 WM_IME_SETCONTEXT       equ 0x0281
 WM_SMTC_BUTTON          equ 0x8011
 WM_APP_FILE_STATE_SCAN  equ 0x8001
+WM_APP_IDENTITY_FLUSH   equ 0x8002
 WM_DPICHANGED           equ 0x02E0
 WM_HOTKEY       equ 0x0312
 WM_APPCOMMAND   equ 0x0319
@@ -293,6 +303,7 @@ NIN_POPUPOPEN   equ 0x0406
 NIN_POPUPCLOSE  equ 0x0407
 NOTIFYICON_VERSION_4 equ 4
 NIM_SETVERSION  equ 4
+NIM_MODIFY      equ 1
 TPM_RIGHTBUTTON equ 0x0002
 
 SW_SHOW         equ 5
@@ -575,10 +586,11 @@ Entry:
     call ensure_single_instance
     test eax, eax
     jz .single_exit
-    ;  阶段2：身份册先于旧 library.dat 初始化；加载/新建失败不阻断旧曲库启动。
+    ; F-11 阶段2：身份册先于旧 library.dat 初始化；加载/新建失败不阻断旧曲库启动。
     xor ecx, ecx
     call identity_runtime_init
     call settings_load
+    call assoc_init
     call history_stats_integration_init
     call load_fonts
     call theme_apply
@@ -655,16 +667,27 @@ Entry:
     call settings_restore_playback
     ; ：启动数据都落内存且槽映射已就绪后，静默补写失配的派生侧存。
     ; 函数只重建缺册/摘要或代际失配项，损坏/未来版及读失败保持封锁。
+    ; O2：补写涉及磁盘重写，不阻塞启动序列；投递一次性自消息，在消息循环
+    ; 首个空闲分派中执行。投递失败则就地同步补写，保持原行为。退出路径
+    ; .destroy 仍会同步重放同一组 flush，因此消息未及处理也不会漏补写。
+    mov rcx, [rel g_hwnd]
+    mov edx, WM_APP_IDENTITY_FLUSH
+    xor r8d, r8d
+    xor r9d, r9d
+    call [rel __imp_PostMessageW]
+    test eax, eax
+    jnz .identity_flush_queued
     call metadata_identity_flush
     call lyrics_identity_flush
     call settings_identity_flush
+.identity_flush_queued:
     call sleep_timer_reset
     call parse_cmdline_import
     call smtc_init
 %if ENABLE_DESKTOP_LYRICS
     call desktop_lyrics_sync
 %endif
-    ; ：启动状态确定后只做一次调度核算，由唯一 Timer owner 决定启停。
+    ; F-21：启动状态确定后只做一次调度核算，由唯一 Timer owner 决定启停。
     call timer_sync
 
 .message_loop:
@@ -764,8 +787,13 @@ file_state_scan_request:
 ; ============================================================
 register_class:
     sub rsp, 0x28
-    mov rcx, [rel g_hInst]
+    ; 图标资源：101 浅色（白底黑符）/ 102 深色（深底白符），按当前主题选择。
     mov edx, 101
+    cmp dword [rel g_theme_dark], 0
+    je .icon_id_ready
+    mov edx, 102
+.icon_id_ready:
+    mov rcx, [rel g_hInst]
     call [__imp_LoadIconW]
     test rax, rax
     jnz .have_icon
@@ -1099,6 +1127,7 @@ theme_apply:
     mov r9d, 4
     call [__imp_DwmSetWindowAttribute]
 .no_dwm:
+    call theme_refresh_icons
 %if ENABLE_DESKTOP_LYRICS
     call desktop_lyrics_refresh
 %endif
@@ -1195,11 +1224,11 @@ init_app_path:
     ret
 
 ; ============================================================
-; 安全路径拼接：目标缓冲区至少 MEDIA_PATH_CAPACITY_CHARS 个 UT 字符
+; 安全路径拼接：目标缓冲区至少 MEDIA_PATH_CAPACITY_CHARS 个 UTF-16 字符
 ; ============================================================
 PATH_BUF_CHARS equ MEDIA_PATH_CAPACITY_CHARS
 ; rcx=目标, rdx=源；返回 eax=1 完整复制，0 源为空/超长（目标置空串）
-; 修复 //：不再静默截断，调用方可判断失败
+; 修复 F-01/F-05/F-23：不再静默截断，调用方可判断失败
 path_copy:
     sub rsp, 0x38
     mov [rsp+0x20], rcx
@@ -1232,7 +1261,7 @@ path_copy:
     ret
 
 ; rcx=目标, rdx=后缀；返回 eax=1 完整追加，0 空间不足/无效（目标保持不变）
-; 修复 //：不再静默截断
+; 修复 F-01/F-05/F-23：不再静默截断
 path_append:
     sub rsp, 0x38
     mov [rsp+0x20], rcx
@@ -1283,7 +1312,7 @@ path_append:
 ; ============================================================
 ensure_single_instance:
     sub rsp, 0x48
-    ; FNV-1a 哈希 g_path_buf（UT 目录路径）
+    ; FNV-1a 哈希 g_path_buf（UTF-16 目录路径）
     lea rcx, [rel g_path_buf]
     mov eax, 0x811C9DC5
 .hash_loop:
@@ -1455,7 +1484,7 @@ font_pick_custom:
     ret
 
 ; ============================================================
-; 图标字体探测与回退（修复 /R2 Win10 缺失 Segoe Fluent Icons）
+; 图标字体探测与回退（修复 F-03/R2 Win10 缺失 Segoe Fluent Icons）
 ; ============================================================
 ; rcx=字体族名，edx=映射列（0=Fluent/原始，1=MDL2）；返回 eax=1
 ; 仅在 GDI 实际选中该字体且所需 glyph 全部存在时接受。
@@ -1942,14 +1971,14 @@ get_solid_brush:
     add rsp, 0x48
     ret
 .create:
-    mov [rsp+0x28], eax          ; 实际探测到的空槽（修复 ）
+    mov [rsp+0x28], eax          ; 实际探测到的空槽（修复 F-02）
     mov ecx, [rsp+0x20]
     call [__imp_CreateSolidBrush]
     mov [rsp+0x30], rax
     mov edx, [rel g_brush_cache_count]
     cmp edx, 64
     jl .insert
-    ; 缓存满：释放旧句柄并重置哈希表，避免无管理对象泄漏（）
+    ; 缓存满：释放旧句柄并重置哈希表，避免无管理对象泄漏（F-02）
     mov dword [rsp+0x38], 0
 .clear_loop:
     mov eax, [rsp+0x38]
@@ -2034,7 +2063,7 @@ get_solid_pen:
     add rsp, 0x48
     ret
 .create:
-    mov [rsp+0x28], eax          ; 实际探测到的空槽（修复 ）
+    mov [rsp+0x28], eax          ; 实际探测到的空槽（修复 F-02）
     xor ecx, ecx
     mov edx, 1
     mov r8d, [rsp+0x20]
@@ -2043,7 +2072,7 @@ get_solid_pen:
     mov edx, [rel g_pen_cache_count]
     cmp edx, 32
     jl .insert
-    ; 缓存满：释放并重置（）
+    ; 缓存满：释放并重置（F-02）
     mov dword [rsp+0x38], 0
 .clear_loop:
     mov eax, [rsp+0x38]
@@ -2179,7 +2208,7 @@ text_line:
 ; 窗口过程
 ; ============================================================
 format_time:
-    ; ecx = tenths, rdx = UT output buffer
+    ; ecx = tenths, rdx = UTF-16 output buffer
     push rbx
     mov r8, rdx
     mov eax, ecx
@@ -2500,6 +2529,8 @@ WndProc:
     je .timer
     cmp r13d, WM_APP_FILE_STATE_SCAN
     je .file_state_scan
+    cmp r13d, WM_APP_IDENTITY_FLUSH
+    je .identity_flush
     cmp r13d, WM_SETTINGCHANGE
     je .settingchange
     cmp r13d, WM_CHAR
@@ -2578,7 +2609,7 @@ WndProc:
 .dpichanged:
     cmp dword [rel g_dpi_override], 0
     jne .dpichanged_done
-    ; 修复 /R8：wParam 低字=新 DPI X、高字=新 DPI Y；校验两方向，优先取有效 X，否则取有效 Y
+    ; 修复 F-12/R8：wParam 低字=新 DPI X、高字=新 DPI Y；校验两方向，优先取有效 X，否则取有效 Y
     mov eax, r14d
     and eax, 0xFFFF
     mov edx, r14d
@@ -2779,6 +2810,14 @@ WndProc:
 .file_state_scan_done:
     xor eax, eax
     jmp .ret
+.identity_flush:
+    ; 启动后一次性派生侧存补写；与退出路径同一组函数，重复调用按 dirty/
+    ; recovery_pending 状态自然为空操作。
+    call metadata_identity_flush
+    call lyrics_identity_flush
+    call settings_identity_flush
+    xor eax, eax
+    jmp .ret
 .timer:
     cmp r14d, 1
     jne .timer_ignored
@@ -2881,7 +2920,7 @@ WndProc:
     xor eax, eax
     jmp .ret
 .key_refresh:
-    ; /F5: only an enabled, non-editing main window may refresh cached
+    ; F5: only an enabled, non-editing main window may refresh cached
     ; file state.  Ignore auto-repeat and preserve all navigation/playback data.
     cmp r14d, VK_F5
     jne .def
@@ -3482,7 +3521,7 @@ col_drag_update:
     ret
 
 ; ============================================================
-;  拖动排序窗口协调（纯顺序模型见 drag_reorder.inc）
+; 拖动排序窗口协调（纯顺序模型见 drag_reorder.inc）
 ; ============================================================
 
 drag_reorder_clear_failure:
@@ -4660,10 +4699,9 @@ left_click:
     mov eax, [rsp+0x28]
     cmp dword [rel g_multi_select], 0
     jne .row_select_toggle
-    mov ecx, [rel g_view]
-    mov edx, [rsp+0x2C]
-    mov r8d, [rsp+0x20]
-    mov r9d, [rsp+0x24]
+    mov ecx, [rsp+0x20]
+    mov edx, [rsp+0x24]
+    mov r8d, [rsp+0x2C]
     call drag_reorder_ui_begin
     test eax, eax
     jnz .done
@@ -5006,7 +5044,7 @@ toggle_play_sim:
     ret
 
 ; ============================================================
-; ：唯一窗口 Timer owner。
+; F-21：唯一窗口 Timer owner。
 ; 状态是唯一依据：淡入淡出 20 ms；播放、队列延迟保存或 SMTC 待同步
 ; 为 200 ms；桌面歌词可见且其余任务空闲时降到 1 s；否则停用。
 ; ============================================================
@@ -7088,7 +7126,7 @@ view_index_to_track:
     mov eax, -1
     ret
 
-; ecx=从 1 起的无符号序号；rdx=UT 目标；r8d=目标容量（含终止符）。
+; ecx=从 1 起的无符号序号；rdx=UTF-16 目标；r8d=目标容量（含终止符）。
 ; eax=1 成功，0 失败；失败时不写目标。
 format_view_index:
     test ecx, ecx
@@ -7636,17 +7674,17 @@ draw_player_bar:
     add r8d, 10
     mov r9d, 155
     call text_line
-    ;  feedback is an in-app, non-modal status line.  A summary exists
+    ; feedback is an in-app, non-modal status line. A summary exists
     ; only after a real failure; the next normal attempt begins a new cycle and
     ; restores the artist row automatically.
-    cmp dword [rel g_playback_skip_cycle_failures], 0
+    cmp dword [rel g_playback_guard_cycle_failures], 0
     je .pb_artist
-    cmp dword [rel g_playback_skip_summary_status], PLAYBACK_SKIP_STATUS_SUCCESS
-    je .pb_playback_skip_status
-    cmp dword [rel g_playback_skip_summary_status], PLAYBACK_SKIP_STATUS_STOPPED
+    cmp dword [rel g_playback_guard_summary_status], F07_STATUS_SUCCESS
+    je .pb_playback_guard_status
+    cmp dword [rel g_playback_guard_summary_status], F07_STATUS_STOPPED
     jne .pb_artist
-.pb_playback_skip_status:
-    call playback_skip_status_text
+.pb_playback_guard_status:
+    call playback_guard_skip_status_text
     mov rcx, rax
     SET_TEXT g_font_11, g_clr_text2, FLAG_LEFT, 18
     mov edx, 68
@@ -8217,7 +8255,7 @@ font_slots:
     dq 0
 
 %include "file_state.inc"
-%include "playback_skip.inc"
+%include "playback_guard_skip.inc"
 %include "import_result.inc"
 %include "import_task.inc"
 %include "import_progress_ui.inc"
@@ -8235,14 +8273,16 @@ font_slots:
 %include "effects.inc"
 %include "library.inc"
 %include "playlists.inc"
+%include "playlist_import.inc"
 %include "m3u_core.inc"
 %include "m3u_playlist.inc"
 %include "hotkey_config.inc"
 %include "hotkey_runtime.inc"
 %include "features.inc"
-%include "playback_skip_integration.inc"
+%include "playback_guard_integration.inc"
 %include "batch_undo.inc"
 %include "batch.inc"
+%include "assoc.inc"
 %include "settings.inc"
 %include "historyfile.inc"
 %include "debug.inc"

@@ -47,8 +47,8 @@ dialog_defaults_emit_2:
     lea rax, [rcx+2]
     ret
 
-; rcx=源 UT、edx=源长度、r8=目标、r9d=目标内容容量（不含 NUL）。
-; 返回 eax=写入的 UT 码元数。非法 UT 或空跨度返回 0。保留合法代理对；
+; rcx=源 UTF-16、edx=源长度、r8=目标、r9d=目标内容容量（不含 NUL）。
+; 返回 eax=写入的 UTF-16 码元数。非法 UTF-16 或空跨度返回 0。保留合法代理对；
 ; Windows 文件名非法字符替换为 '_'，首尾空格/点裁去，只做长度截断。
 dialog_defaults_sanitize_span:
     push rbx

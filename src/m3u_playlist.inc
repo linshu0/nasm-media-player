@@ -1,10 +1,10 @@
 ; ============================================================
-;  M3U/M3U8 接入层（无弹窗核心 API + 歌单菜单入口）
+; M3U/M3U8 接入层（无弹窗核心 API + 歌单菜单入口）
 ;
-; m3u_playlist_import(ecx=歌单槽, rdx=UT M3U 路径) -> M3U_PLAYLIST_*
-; m3u_playlist_export(ecx=歌单槽, rdx=UT 目标路径) -> M3U_PLAYLIST_*
-; m3u_playlist_import_selected(rcx=UT M3U 路径)
-; m3u_playlist_export_selected(rcx=UT 目标路径)
+; m3u_playlist_import(ecx=歌单槽, rdx=UTF-16 M3U 路径) -> M3U_PLAYLIST_*
+; m3u_playlist_export(ecx=歌单槽, rdx=UTF-16 目标路径) -> M3U_PLAYLIST_*
+; m3u_playlist_import_selected(rcx=UTF-16 M3U 路径)
+; m3u_playlist_export_selected(rcx=UTF-16 目标路径)
 ;
 ; 导入只向已有歌单追加。先解析并验证全部条目：媒体必须真实存在且已经属于
 ; 现有媒体库；用现有 find_track_by_path（路径或 FileId）复用原槽，不新增曲库
@@ -131,7 +131,7 @@ s_m3u_warn_identity_save:
 section .text
 
 ; 单次 GetFullPathNameW；只用于调用者明确给出的 M3U/导出路径。
-; rcx=输入 UT 路径, rdx=520 字符目标；eax=1 成功。
+; rcx=输入 UTF-16 路径, rdx=520 字符目标；eax=1 成功。
 m3u_canonicalize_explicit:
     sub rsp, 0x28
     mov [rsp+0x20], rdx
@@ -216,7 +216,7 @@ m3u_path_has_m3u_extension:
     add rsp, 0x28
     ret
 
-; 从 core 的未终止 UTLE 区间复制到有界、带 NUL 的临时路径。
+; 从 core 的未终止 UTF-16LE 区间复制到有界、带 NUL 的临时路径。
 ; rcx=目标, edx=字符容量, r8=源, r9d=字节数；eax=1 成功。
 m3u_copy_range:
     push rdi
@@ -430,7 +430,7 @@ m3u_existing_media_file:
     add rsp, 0x28
     ret
 
-; 把以 NUL 结尾的 UT 字串追加到 g_m3u_doc 数据区（不写终止符）。
+; 把以 NUL 结尾的 UTF-16 字串追加到 g_m3u_doc 数据区（不写终止符）。
 ; rcx=字串, edx=允许的最大字节数；eax=0 成功，r8d=offset，r9d=bytes。
 m3u_doc_append_wstr:
     push rbx
@@ -483,7 +483,7 @@ m3u_doc_append_wstr:
     pop rbx
     ret
 
-; ecx=无符号 32 位数，rdx=至少 24 字节目标；写 UT 十进制与 NUL。
+; ecx=无符号 32 位数，rdx=至少 24 字节目标；写 UTF-16 十进制与 NUL。
 m3u_format_uint32:
     mov r8, rdx
     lea r9, [r8+24]

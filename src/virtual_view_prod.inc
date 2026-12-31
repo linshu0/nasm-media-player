@@ -1,7 +1,7 @@
 bits 64
 default rel
 
-;  production adapter for the pure virtual-view arithmetic model.
+; production adapter for the pure virtual-view arithmetic model.
 ;
 ; Production list state remains bounded by the existing buffers and
 ; MAX_TRACKS.  These helpers only translate that state into the model's

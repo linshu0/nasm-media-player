@@ -1,5 +1,5 @@
 ; ============================================================
-;  ：主媒体库移除入口、确认、汇总反馈与 UI 刷新。
+; P4：主媒体库移除入口、确认、汇总反馈与 UI 刷新。
 ;
 ; 曲目定位始终先转稳定 ID，再一次性交给 library_remove_ids。本文件只操作
 ; 窗口状态和程序事务，不直接处理磁盘媒体文件。
@@ -183,7 +183,7 @@ library_remove_ui_confirm:
     add rsp, 0x28
     ret
 
-; 结果反馈类别；返回 0 表示回滚失败使用独立提示，其余为  错误类别文本。
+; 结果反馈类别；返回 0 表示回滚失败使用独立提示，其余为 P3 错误类别文本。
 library_remove_ui_failure_category:
     cmp ecx, LIBRARY_REMOVE_IDS_ROLLBACK_FAILED
     je .rollback
@@ -219,7 +219,7 @@ library_remove_ui_report_success:
     add rsp, 0x28
     ret
 
-; ecx= 返回值。只显示对应失败类别，不清理选择、不刷新成成功状态。
+; ecx=P3 返回值。只显示对应失败类别，不清理选择、不刷新成成功状态。
 library_remove_ui_report_failure:
     sub rsp, 0x38
     mov [rsp+0x20], ecx
@@ -276,7 +276,7 @@ library_remove_ui_request:
     call library_remove_ui_report_success
     jmp .done
 .failed:
-    ;  可能在回滚保留的“已停止”状态上返回失败；只重绘现状，不执行成功清理。
+    ; P3 可能在回滚保留的“已停止”状态上返回失败；只重绘现状，不执行成功清理。
     mov [rsp+0x28], eax
     call invalidate_window
     mov ecx, [rsp+0x28]

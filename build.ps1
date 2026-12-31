@@ -70,7 +70,7 @@ try {
 }
 
 $libs = @('kernel32', 'user32', 'gdi32', 'gdiplus', 'dwmapi', 'advapi32', 'comdlg32', 'shell32', 'ole32', 'imm32', 'combase', 'comctl32', 'shlwapi') | ForEach-Object { Join-Path $imports "$_.lib" }
-$exe = Join-Path $root 'dist\MediaPlayer.exe'
+$exe = Join-Path $root 'dist\音乐播放器.exe'
 $linkArgs = @('/nologo', '/subsystem:windows', '/entry:Entry', '/machine:x64', '/nodefaultlib', '/debug', ('/pdb:' + (Join-Path $root 'build\MediaPlayer.pdb')), ('/map:' + (Join-Path $root 'build\MediaPlayer.map')), ('/out:' + $exe), (Join-Path $root 'build\mediaplayer.obj'), $resource) + $libs
 & (Join-Path $llvm 'lld-link.exe') @linkArgs
 if ($LASTEXITCODE -ne 0) { throw 'LLD 链接失败' }

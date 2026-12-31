@@ -1,5 +1,5 @@
 ; ============================================================
-;  阶段 2：独立身份册的进程内生命周期与曲目槽映射
+; F-11 阶段 2：独立身份册的进程内生命周期与曲目槽映射
 ;
 ; 身份册与旧 library.dat 分开保存。本模块只在内存中维护 g_tracks 的
 ; 并行槽位 ID；TRACK_SIZE、TRACK 结构和七种旧 DAT 均不改变。
@@ -417,7 +417,7 @@ identity_runtime_prepare_clear:
     add rsp, 0x28
     ret
 
-;  ：只把一个活动 ID 转墓碑并先提交身份册。成功时保留完整的
+; P1：只把一个活动 ID 转墓碑并先提交身份册。成功时保留完整的
 ; 活动册前像，供随后 library.dat 写失败时精准恢复。要求没有旁挂待保存
 ; 变更，避免本事务顺带提交无关 ID。
 ; rcx=稳定 ID；返回 TRACK_IDENTITY_OK 或验证/保存错误。
@@ -485,7 +485,7 @@ identity_runtime_prepare_remove_id:
     add rsp, 0x38
     ret
 
-;  ：一个已核验的稳定 ID 数组作为同一身份册事务。仅序列化一次、
+; P3：一个已核验的稳定 ID 数组作为同一身份册事务。仅序列化一次、
 ; 只保存一次；任一 ID 无法墓碑化时恢复刚捕获的活动册前像，不触碰磁盘。
 ; 成功后的 remove_active 与单 ID 入口语义相同，提交侧存或 library.dat 失败
 ; 时由 identity_runtime_remove_restore 原子恢复整册。
@@ -620,7 +620,7 @@ identity_runtime_remove_commit:
     mov eax, TRACK_IDENTITY_INVALID
     ret
 
-;  的 commit 会清掉传入槽位的并行 ID。 已按映射平移整个并行数组，
+; P1 的 commit 会清掉传入槽位的并行 ID。P2 已按映射平移整个并行数组，
 ; 目标槽此时属于原下一首曲目，不能再用旧槽号清理。此入口只结束已经先
 ; 落盘的身份册墓碑事务；调用者负责保留已经验证的新 slot_ids。
 identity_runtime_remove_finish:

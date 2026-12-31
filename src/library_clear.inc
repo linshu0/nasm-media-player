@@ -1,7 +1,7 @@
 ; ============================================================
 ; ：整库清空的可回滚事务
 ;
-; 提交顺序与   相同：身份册先墓碑化，七域侧存逐个使用静默保存，
+; 提交顺序与 P3 相同：身份册先墓碑化，七域侧存逐个使用静默保存，
 ; 最后写旧 library.dat，全部成功后关闭身份册事务。没有跨文件 WAL；进程在
 ; 提交中退出时仍由身份册摘要门禁拒绝错代号片，这是已接受的残差。
 ; ============================================================
@@ -45,7 +45,7 @@ s_clear_rollback_failed:
 
 section .text
 
-; ecx=阶段号。与  一样，命中后只触发一次，避免干扰后续真实恢复。
+; ecx=阶段号。与 P3 一样，命中后只触发一次，避免干扰后续真实恢复。
 library_clear_test_fail:
     cmp ecx, [rel g_library_clear_test_fail_stage]
     jne .pass
@@ -477,9 +477,9 @@ library_clear_transaction:
 .fresh:
     cmp dword [rel g_identity_runtime_state], IDENTITY_RUNTIME_READY
     jne .identity_before_snapshot
-    cmp dword [rel g_library_remove_batch_rollback_pending], 0
+    cmp dword [rel g_library_remove_apply_rollback_pending], 0
     jne .identity_before_snapshot
-    call library_remove_batch_snapshot
+    call library_remove_apply_snapshot
     call identity_runtime_clear_prepare
     test eax, eax
     jnz .identity_prepare_failed
@@ -579,7 +579,7 @@ library_clear_transaction:
 .internal_failed:
     mov ebx, LIBRARY_CLEAR_ROLLBACK_FAILED
 .rollback:
-    call library_remove_batch_restore_memory
+    call library_remove_apply_restore_memory
     call library_clear_restore_disk
     test eax, eax
     jz .rollback_failed
@@ -592,7 +592,7 @@ library_clear_transaction:
     jmp .return
 .identity_prepare_failed:
     ; 身份册原子写失败时尚未动任何旧文件；只恢复已经捕获的内存前像。
-    call library_remove_batch_restore_memory
+    call library_remove_apply_restore_memory
     mov eax, LIBRARY_CLEAR_IDENTITY_FAILED
     mov [rel g_library_clear_last_status], eax
     jmp .return

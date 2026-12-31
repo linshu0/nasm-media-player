@@ -5,6 +5,7 @@
 global g_hotkey_cfg, g_hotkey_candidate, g_hotkey_file_state
 global g_hotkey_capture_active, g_hotkey_capture_index, g_hotkey_ui_error
 global g_media_hotkeys_ok
+global g_hotkey_register_fail_code, g_hotkey_occupied_by_other
 global hotkey_config_defaults, hotkey_config_set, hotkey_config_capture
 global hotkey_config_encode, hotkey_config_decode, hotkey_transaction_decision
 global hotkey_config_load, hotkey_format_binding
@@ -25,6 +26,12 @@ g_hotkey_capture_active resd 1
 g_hotkey_capture_index  resd 1
 g_hotkey_ui_error       resd 1
 g_media_hotkeys_ok      resd 1
+; O6：最近一次 RegisterHotKey 失败的 Win32 错误码（0=本轮注册集成功或未尝试），
+; 以及启动注册因“键已被占用”失败时置 1 的诊断位。全局键为系统级独占：
+; 多实例并存时仅首个成功注册的实例拥有媒体键，其余实例保持未接管并走
+; WM_APPCOMMAND 11..14 回退，不重试抢占。
+g_hotkey_register_fail_code resd 1
+g_hotkey_occupied_by_other  resd 1
 
 section .data
 s_hotkeys_file:
@@ -56,6 +63,9 @@ s_hk_err_duplicate:
 s_hk_err_register:
     dw 0x7CFB, 0x7EDF, 0x51B2, 0x7A81, 0xFF1A, 0x65B0, 0x7ED1, 0x5B9A, 0x672A, 0x542F, 0x7528, 0xFF0C
     dw 0x5DF2, 0x6062, 0x590D, 0x539F, 0x5FEB, 0x6377, 0x952E, 0x0000
+s_hk_err_register_occupied:
+    dw 0x5168, 0x5C40, 0x5A92, 0x4F53, 0x952E, 0x5DF2, 0x88AB, 0x5176, 0x5B83, 0x7A0B, 0x5E8F, 0x6216, 0x53E6, 0x4E00, 0x5B9E, 0x4F8B, 0x5360, 0x7528, 0xFF0C
+    dw 0x672C, 0x7A97, 0x53E3, 0x6539, 0x7528, 0x7CFB, 0x7EDF, 0x5A92, 0x4F53, 0x952E, 0x6D88, 0x606F, 0x3002, 0x0000
 s_hk_err_save:
     dw 0x4FDD, 0x5B58, 0x5931, 0x8D25, 0xFF1A, 0x5DF2, 0x6062, 0x590D, 0x539F, 0x5FEB, 0x6377, 0x952E
     dw 0x548C, 0x539F, 0x914D, 0x7F6E, 0x0000
@@ -198,6 +208,10 @@ hotkey_register_set:
     inc dword [rsp+0x28]
     jmp .register_loop
 .rollback:
+    ; 先取错误码再回滚：UnregisterHotKey 可能改写 last-error。
+    call [__imp_GetLastError]
+    mov [rel g_hotkey_register_fail_code], eax
+.rollback_loop:
     cmp dword [rsp+0x28], 0
     je .no
     dec dword [rsp+0x28]
@@ -205,8 +219,9 @@ hotkey_register_set:
     mov edx, [rsp+0x28]
     inc edx
     call [__imp_UnregisterHotKey]
-    jmp .rollback
+    jmp .rollback_loop
 .ok:
+    mov dword [rel g_hotkey_register_fail_code], 0
     mov eax, 1
     jmp .done
 .no:
@@ -258,16 +273,28 @@ media_hotkeys_init:
     test eax, eax
     jz .failed
     mov dword [rel g_media_hotkeys_ok], 1
+    mov dword [rel g_hotkey_occupied_by_other], 0
     cmp dword [rel g_hotkey_ui_error], 1
     jne .done
     mov dword [rel g_hotkey_ui_error], 0
     jmp .done
 .failed:
     mov dword [rel g_media_hotkeys_ok], 0
+    ; O6：ERROR_HOTKEY_ALREADY_REGISTERED(1409) 表示该全局键已被其它程序或
+    ; 本播放器另一实例占用。此时不接管全局键，状态行给出占用说明；媒体键
+    ; 消息仍由既有 WM_APPCOMMAND 11..14 回退处理。其它失败保持原“注册失败”。
+    cmp dword [rel g_hotkey_register_fail_code], 1409
+    jne .failed_other
+    mov dword [rel g_hotkey_occupied_by_other], 1
+    mov dword [rel g_hotkey_ui_error], 6
+    jmp .done
+.failed_other:
+    mov dword [rel g_hotkey_occupied_by_other], 0
     mov dword [rel g_hotkey_ui_error], 1
     jmp .done
 .disabled:
     mov dword [rel g_media_hotkeys_ok], 0
+    mov dword [rel g_hotkey_occupied_by_other], 0
 .done:
     add rsp, 0x28
     ret
@@ -482,7 +509,7 @@ media_hotkeys_apply_candidate:
     add rsp, 0x48
     ret
 
-; 将一条绑定格式化到 r8 指向的 UT 缓冲，显示实际 modifiers 与 VK。
+; 将一条绑定格式化到 r8 指向的 UTF-16 缓冲，显示实际 modifiers 与 VK。
 hotkey_format_binding:
     sub rsp, 0x48
     mov [rsp+0x20], ecx
@@ -553,6 +580,8 @@ media_hotkeys_status_text:
     je .file_error
     cmp dword [rel g_hotkey_ui_error], 2
     je .save_error
+    cmp dword [rel g_hotkey_ui_error], 6
+    je .register_occupied
     cmp dword [rel g_settings_hotkeys], 0
     je .disabled
     cmp dword [rel g_hotkey_ui_error], 1
@@ -573,6 +602,9 @@ media_hotkeys_status_text:
     jmp .done
 .register_error:
     lea rax, [rel s_hk_err_register]
+    jmp .done
+.register_occupied:
+    lea rax, [rel s_hk_err_register_occupied]
     jmp .done
 .disabled:
     lea rax, [rel s_set_hotkeys_desc_disabled]

@@ -8,11 +8,11 @@ g_tray_version4 resd 1
 g_tray_sleep_text resb 256
 
 section .data
-; AppendMenuW rejects odd-address UT strings on Windows; every menu
+; AppendMenuW rejects odd-address UTF-16 strings on Windows; every menu
 ; label in this section is a WCHAR array and must stay 2-byte aligned.
 align 2
 s_tray_hide_title:
-    dw 0x5A92, 0x4F53, 0x64AD, 0x653E, 0x5668, 0
+    dw 0x97F3, 0x4E50, 0x64AD, 0x653E, 0x5668, 0
 s_tray_hide_info:
     dw 0x5DF2, 0x6700, 0x5C0F, 0x5316, 0x5230, 0x6258, 0x76D8, 0xFF0C, 0x70B9, 0x51FB, 0x6258, 0x76D8, 0x56FE, 0x6807, 0x53EF, 0x6062, 0x590D, 0x64AD, 0x653E, 0x5668, 0
 s_tray_sleep_title:
@@ -46,8 +46,12 @@ tray_init:
     mov dword [rax+16], 1
     mov dword [rax+20], 7
     mov dword [rax+24], TRAY_CALLBACK
-    mov rcx, [rel g_hInst]
     mov edx, 101
+    cmp dword [rel g_theme_dark], 0
+    je .tray_icon_id_ready
+    mov edx, 102
+.tray_icon_id_ready:
+    mov rcx, [rel g_hInst]
     call [__imp_LoadIconW]
     test rax, rax
     jnz .have_icon
@@ -417,4 +421,48 @@ tray_popup_menu:
     jmp .done
 .done:
     add rsp, 0x78
+    ret
+
+; 按当前主题为窗口和托盘选择浅色/深色图标资源（101 浅 / 102 深）。
+; theme_apply 末尾调用：启动第二次调用时设置窗口图标；主题切换或
+; WM_SETTINGCHANGE 时同时更新窗口标题栏/任务栏图标与托盘图标。
+theme_refresh_icons:
+    sub rsp, 0x38
+    cmp qword [rel g_hwnd], 0
+    jne .has_target
+    cmp dword [rel g_tray_added], 0
+    je .done
+.has_target:
+    mov edx, 101
+    cmp dword [rel g_theme_dark], 0
+    je .icon_id_ok
+    mov edx, 102
+.icon_id_ok:
+    mov rcx, [rel g_hInst]
+    call [__imp_LoadIconW]
+    test rax, rax
+    jz .done
+    mov [rsp+0x20], rax
+    mov rcx, [rel g_hwnd]
+    test rcx, rcx
+    jz .tray
+    mov edx, WM_SETICON
+    mov r8d, 1                    ; ICON_BIG
+    mov r9, [rsp+0x20]
+    call [__imp_SendMessageW]
+    mov rcx, [rel g_hwnd]
+    mov edx, WM_SETICON
+    xor r8d, r8d                  ; ICON_SMALL
+    mov r9, [rsp+0x20]
+    call [__imp_SendMessageW]
+.tray:
+    cmp dword [rel g_tray_added], 0
+    je .done
+    mov rax, [rsp+0x20]
+    mov [rel g_nid+32], rax
+    mov ecx, NIM_MODIFY
+    lea rdx, [rel g_nid]
+    call [__imp_Shell_NotifyIconW]
+.done:
+    add rsp, 0x38
     ret

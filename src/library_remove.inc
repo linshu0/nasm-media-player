@@ -1,9 +1,9 @@
 ; ============================================================
-;  / 受限切片
+; P0/P1 受限切片
 ;
-;  只为调用者填写影响计划。它只读活动槽、身份册及当前内存中的七域
-; 状态，不刷新视图、不删除缓存、不写盘。 只接受最后活动槽，并且
-; 该槽在所有已覆盖域中都没有载荷或引用。这个保守策略是  的数据
+; P0 只为调用者填写影响计划。它只读活动槽、身份册及当前内存中的七域
+; 状态，不刷新视图、不删除缓存、不写盘。P1 只接受最后活动槽，并且
+; 该槽在所有已覆盖域中都没有载荷或引用。这个保守策略是 P1 的数据
 ; 移除底座，不提供任意单曲移除或 UI 入口。
 ; ============================================================
 
@@ -54,7 +54,7 @@ LIBRARY_REMOVE_P1_LIBRARY_FAILED    equ 4
 LIBRARY_REMOVE_P1_ROLLBACK_FAILED   equ 5
 LIBRARY_REMOVE_P1_INTERNAL_FAILED   equ 6
 
-;  内部入口。成功只表示曲库压缩、七域配对写入和身份册墓碑都完成；
+; P2 内部入口。成功只表示曲库压缩、七域配对写入和身份册墓碑都完成；
 ; 派生 UI 状态由入口自行纠正，调用者仍须在窗口线程刷新绘制。
 LIBRARY_REMOVE_P2_OK                equ 0
 LIBRARY_REMOVE_P2_PLAN_REJECTED     equ 1
@@ -425,7 +425,7 @@ library_remove_plan:
     mov eax, LIBRARY_REMOVE_PLAN_INVALID
     ret
 
-;  只改身份册和 windowless 曲库写入；所有额外域由计划拒绝，所以本切片
+; P1 只改身份册和 windowless 曲库写入；所有额外域由计划拒绝，所以本切片
 ; 不调用任何域保存函数，也不会重排其它槽。曲库失败先恢复内存前像，
 ; 再让运行时恢复并原子保存身份册前像。
 library_remove_p1_last:
@@ -607,10 +607,10 @@ library_remove_p1_last:
     ret
 
 ; ============================================================
-;  ：中间槽压缩的保守内部底座
+; P2：中间槽压缩的保守内部底座
 ;
 ; 目标曲目仍须无载荷/无引用，当前播放活动流和封面显示也拒绝；因此目标
-; 曲目的产品销毁策略仍留给 。目标之后曲目的元数据、歌词、收藏、队列、
+; 曲目的产品销毁策略仍留给 P3。目标之后曲目的元数据、歌词、收藏、队列、
 ; 自定义顺序、历史、歌单、last_track 和封面槽则全部通过稳定槽映射搬移。
 ; 身份册先写墓碑；后段失败时恢复身份册前像、完整内存前像和旧域文件。
 ; 这不是跨文件崩溃原子事务，回滚重存失败会明确返回 ROLLBACK_FAILED。
@@ -699,7 +699,7 @@ library_remove_p2_ids_valid:
     ret
 
 ; rcx=槽数数组，edx=项数，r8d=旧曲目数，r9d=待删除槽。目标引用在
-;  一律拒绝；其它越界引用也拒绝，绝不把它们静默裁掉。
+; P2 一律拒绝；其它越界引用也拒绝，绝不把它们静默裁掉。
 library_remove_p2_refs_valid:
     xor eax, eax
 .loop:
@@ -933,7 +933,7 @@ library_remove_p2_save_playlists:
     add rsp, 0x28
     ret
 
-; 普通 metadata 保存会保留侧存失败， 必须把“活动绑定确实写成”作为
+; 普通 metadata 保存会保留侧存失败，P2 必须把“活动绑定确实写成”作为
 ; 提交条件，否则后续槽号已压缩而侧存会拒绝整份映射。
 library_remove_p2_save_metadata:
     sub rsp, 0x28
@@ -1457,7 +1457,7 @@ library_remove_p2_compact:
     test eax, eax
     jz .library_failed
 
-    ; slot_ids 已经整体平移，不能再按旧槽号调用  commit；专用 finish 只
+    ; slot_ids 已经整体平移，不能再按旧槽号调用 P1 commit；专用 finish 只
     ; 结束墓碑事务，不触碰现在属于另一首 ID 的目标槽。
     call identity_runtime_remove_finish
     test eax, eax
@@ -1669,5 +1669,5 @@ library_remove_p2_finish_derived:
 .view_done:
     ret
 
-%include "library_remove_batch.inc"
+%include "library_remove_apply.inc"
 %include "library_clear.inc"

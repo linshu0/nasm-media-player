@@ -1,5 +1,5 @@
 ; ============================================================
-; ：文本/路径容量与转换结果（除 *_BYTES 外，容量均含末尾 UT NUL）
+; F-19：文本/路径容量与转换结果（除 *_BYTES 外，容量均含末尾 UTF-16 NUL）
 ; ============================================================
 ; 运行期完整媒体路径和既有磁盘路径字段是两套契约；不得用扩大磁盘字段来
 ; 解决运行期路径问题。以下数值只命名现状，不改变任何持久化格式/版本。
@@ -22,9 +22,9 @@ TAG_CONVERT_INVALID_ENCODING equ 3
 TAG_CONVERT_EMBEDDED_NUL equ 4
 TAG_CONVERT_BAD_ARGUMENT equ 5
 
-; ：UT 路径校验和比较/哈希投影的单一契约。长度均以 UT
+; ：UTF-16 路径校验和比较/哈希投影的单一契约。长度均以 UTF-16
 ; 码元计且不含终止 NUL；路径允许的最大内容长度为 519。FNV 常量只定义在
-; 这里，所有路径身份哈希必须继续逐 UT 码元执行 FNV-1a 64。
+; 这里，所有路径身份哈希必须继续逐 UTF-16 码元执行 FNV-1a 64。
 MEDIA_PATH_MAX_CONTENT_CHARS equ MEDIA_PATH_CAPACITY_CHARS - 1
 MEDIA_TEXT_OK equ 0
 MEDIA_TEXT_EMPTY equ 1
@@ -37,7 +37,7 @@ MEDIA_PATH_FNV64_PRIME equ 0x00000100000001B3
 
 section .text
 
-; rcx=UT 文本，edx=显式码元数（不含终止 NUL），r8d=允许的最大码元数。
+; rcx=UTF-16 文本，edx=显式码元数（不含终止 NUL），r8d=允许的最大码元数。
 ; 返回 MEDIA_TEXT_*。这是唯一做长度、嵌入 NUL 与代理对校验的入口；
 ; 空文本和无结束符的裸跨度均须显式传入长度，不能靠截断掩盖错误。
 media_utf16_validate_span:
@@ -98,7 +98,7 @@ media_utf16_validate_span:
     mov eax, MEDIA_TEXT_BAD_ARGUMENT
     ret
 
-; rcx=NUL 结尾 UT 文本，edx=允许的最大码元数，r8=长度输出（可为空）。
+; rcx=NUL 结尾 UTF-16 文本，edx=允许的最大码元数，r8=长度输出（可为空）。
 ; 在 max+1 个码元窗口内查找结束符，再交由上面的显式跨度入口校验。
 ; NUL 结尾接口以首个 NUL 为结束符；调用方若还持有原始字节长度，必须先调用
 ; media_utf16_validate_span，才能发现 NUL 后的实质内容。
@@ -151,7 +151,7 @@ media_utf16_measure_bounded:
     pop rbx
     ret
 
-; ecx=一个 UT 码元，eax=比较/哈希投影。只改变 eax；唯一投影规则是
+; ecx=一个 UTF-16 码元，eax=比较/哈希投影。只改变 eax；唯一投影规则是
 ; 反斜杠改为斜杠、仅 ASCII A..Z 改为小写。非 ASCII 大小写和代理项保持原值。
 media_path_project_unit:
     mov eax, ecx
@@ -167,7 +167,7 @@ media_path_project_unit:
 .done:
     ret
 
-; rcx/a、rdx/b=NUL 结尾路径，r8d=最大码元数。两侧先经同一长度/UT
+; rcx/a、rdx/b=NUL 结尾路径，r8d=最大码元数。两侧先经同一长度/UTF-16
 ; 校验，再逐码元投影比较。任一无效或超长均不相等；返回 1/0。
 media_path_compare_bounded:
     push rbx
@@ -216,7 +216,7 @@ media_path_compare_bounded:
     pop rbx
     ret
 
-; rcx=当前 FNV-1a 64 值，edx=原始 UT 码元，rax=吸收后的值。
+; rcx=当前 FNV-1a 64 值，edx=原始 UTF-16 码元，rax=吸收后的值。
 ; 路径比较和身份哈希都调用 media_path_project_unit；FNV 仍按原算法逐码元。
 media_path_hash_fnv1a64_unit:
     sub rsp, 0x28
@@ -229,7 +229,7 @@ media_path_hash_fnv1a64_unit:
     add rsp, 0x28
     ret
 
-; rcx=NUL 结尾 UT 路径。返回 eax=1 表示非空且可完整存入运行期路径槽；
+; rcx=NUL 结尾 UTF-16 路径。返回 eax=1 表示非空且可完整存入运行期路径槽；
 ; 0 表示空、无效或过长。路径策略不提供截断前缀。
 media_path_fits_storage:
     sub rsp, 0x28

@@ -123,12 +123,19 @@ folder_import_recursive:
     call audio_format_label
     test rax, rax
     jz .next
-    ; 仍在一个音频候选边界停止；该候选由统一结果码记为“曲库满”，
+    ; 歌单视图导入：音频候选交给歌单导入（库中已有直接引用，新文件先入库）
+    cmp dword [rel g_import_target_playlist], 0
+    jge .playlist_file
+    ; F-04仍在一个音频候选边界停止；该候选由统一结果码记为“曲库满”，
     ; 不把目录项或非音频文件误计为导入失败。
     cmp dword [rel g_track_count], MAX_TRACKS
     jge .full_file
     lea rcx, [rsp+0x40]
     call import_batch_audio_path
+    jmp .next
+.playlist_file:
+    lea rcx, [rsp+0x40]
+    call playlist_import_batch_path
     jmp .next
 .full_file:
     lea rcx, [rsp+0x40]
@@ -171,9 +178,18 @@ folder_import_start:
     call import_result_reset_batch
     call import_progress_ui_begin
     mov dword [rel g_import_silent], 1
+    cmp dword [rel g_import_target_playlist], 0
+    jl .no_pl_reset
+    call playlist_import_reset_counts
+.no_pl_reset:
     mov rcx, [rsp+0x20]
     call folder_import_recursive
     mov ecx, [rsp+0x28]
+    cmp dword [rel g_import_target_playlist], 0
+    jl .finish_library
+    call finish_playlist_import
+    jmp .done
+.finish_library:
     call finish_batch_import
 .done:
     add rsp, 0x38
@@ -185,7 +201,7 @@ open_folder_dialog:
     mov edx, 2
     call [__imp_CoInitializeEx]
     mov [rsp+0x60], eax
-    ; 修复 ：HRESULT < 0（如 RPC_E_CHANGED_MODE）时不得继续调用 Shell API
+    ; 修复 F-15：HRESULT < 0（如 RPC_E_CHANGED_MODE）时不得继续调用 Shell API
     test eax, eax
     js .done
     mov rax, [rel g_hwnd]

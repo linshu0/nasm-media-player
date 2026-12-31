@@ -112,12 +112,12 @@ CMD_FONT_HARMONY equ 0x123D
 CMD_FONT_SYSTEM equ 0x123E
 CMD_FONT_CUSTOM equ 0x123F
 
-;  阶段3：隔离集成夹具需要配置进程内队列/路径夹具；不改变接口行为。
+; F-11 阶段3：隔离集成夹具需要配置进程内队列/路径夹具；不改变接口行为。
 global queue_save_file, queue_save_file_no_notify
 global queue_load_file, queue_build_path, write_file_atomic
 global g_queue_count, g_queue_order, g_queue_buf, g_queue_path, g_queue_dirty
 global g_track_count, g_path_buf
-;  无窗口夹具通过真实 rebuild/filter 链检查计数、顺序与排序。
+; 无窗口夹具通过真实 rebuild/filter 链检查计数、顺序与排序。
 global rebuild_view, g_view_count, g_view_order, g_sort_mode, g_sort_desc
 global custom_sync, custom_save_file, custom_save_file_no_notify, custom_build_path
 global custom_flush_dirty, g_custom_order, g_custom_count, g_custom_buf, g_custom_path
@@ -160,7 +160,7 @@ g_col_duration_w resd 1
 g_col_format_w  resd 1
 g_col_drag      resd 1
 g_col_drag_left resd 1
-;  窗口交互状态；顺序模型位于 drag_reorder.inc。
+; 窗口交互状态；顺序模型位于 drag_reorder.inc。
 g_drag_reorder_ui          resd 1
 g_drag_reorder_start_x     resd 1
 g_drag_reorder_start_y     resd 1
@@ -357,7 +357,7 @@ queue_load_file:
     jle .count_ok
     mov eax, MAX_TRACKS
 .count_ok:
-    ; 修复 ：校验实际字节数覆盖 header + count×4，拒绝截断文件
+    ; 修复 F-22：校验实际字节数覆盖 header + count×4，拒绝截断文件
     mov ecx, eax
     shl ecx, 2
     add ecx, 16
@@ -623,7 +623,7 @@ custom_sync:
     jle .count_ok2
     mov eax, MAX_TRACKS
 .count_ok2:
-    ; 修复 ：校验实际字节数覆盖 header + count×4，拒绝截断文件
+    ; 修复 F-22：校验实际字节数覆盖 header + count×4，拒绝截断文件
     mov ecx, eax
     shl ecx, 2
     add ecx, 16
@@ -847,7 +847,7 @@ queue_add_track:
     ret
 
 ; 仅修改内存的队列移除（不写盘、不重建视图）；eax=1 已移除，0 未找到
-; 修复 R4/：供批量移除循环复用
+; 修复 R4/F-09：供批量移除循环复用
 queue_remove_track_raw:
     sub rsp, 0x38
     mov [rsp+0x20], ecx
@@ -2403,7 +2403,7 @@ show_track_menu:
     lea r9, [rel s_mi_relocate]
     call [__imp_AppendMenuW]
 .after_relink_menu:
-    ;  ：媒体库记录移除只从主库入口出现。
+    ; P4：媒体库记录移除只从主库入口出现。
     cmp dword [rel g_view], VIEW_ALL
     jne .after_library_remove_menu
     mov rcx, [rsp+0x30]
@@ -3064,7 +3064,9 @@ handle_menu_command:
     jb .playlist_add_existing
     jmp .done
 .open:
+    call playlist_import_enter_from_view
     call open_audio_dialog
+    call playlist_import_leave
     jmp .done
 .exit:
     mov dword [rel g_force_exit], 1
@@ -3221,7 +3223,9 @@ handle_menu_command:
     call clear_import_library
     jmp .done
 .import_folder:
+    call playlist_import_enter_from_view
     call open_folder_dialog
+    call playlist_import_leave
     jmp .done
 .settings:
     call open_settings_page

@@ -52,6 +52,11 @@ g_set_clear_history_rect resb 16
 g_set_back_rect resb 16
 g_set_head_font_rect resb 16
 g_set_head_density_rect resb 16
+g_set_font_rect resb 16
+g_set_fade_rect resb 16
+g_set_auto_lrc_rect resb 16
+g_set_close_tray_rect resb 16
+g_set_assoc_rect resb 16
 
 section .data
 set_theme_labels:
@@ -60,6 +65,8 @@ set_repeat_labels:
     dq s_set_repeat_all, s_set_repeat_one, s_set_repeat_none
 set_seek_labels:
     dq s_set_seek_5, s_set_seek_10, s_set_seek_15
+set_font_labels:
+    dq s_set_font_harmony, s_set_font_system, s_set_font_custom
 set_head_font_labels:
     dq s_font_short_90, s_font_short_100, s_font_short_110, s_font_short_120
 set_head_density_labels:
@@ -74,14 +81,17 @@ row_heights:
 set_search_terms_appearance:
     dq s_set_card_appearance, s_set_theme, s_set_theme_system, s_set_theme_light, s_set_theme_dark
     dq s_set_font_size, s_set_density, s_font_90, s_font_100, s_font_110, s_font_120
-    dq s_density_normal, s_density_compact, s_density_loose, 0
+    dq s_density_normal, s_density_compact, s_density_loose
+    dq s_set_font, s_set_font_harmony, s_set_font_system, s_set_font_custom, 0
 set_search_terms_playback:
     dq s_set_card_playback, s_set_repeat, s_set_repeat_all, s_set_repeat_one, s_set_repeat_none
-    dq s_set_seek, s_set_seek_5, s_set_seek_10, s_set_seek_15, s_set_resume, 0
+    dq s_set_seek, s_set_seek_5, s_set_seek_10, s_set_seek_15, s_set_resume
+    dq s_mi_fade, s_mi_auto_lrc, 0
 set_search_terms_library:
-    dq s_set_card_library, s_set_imported, s_set_playlists, s_set_clear_library, s_set_clear_history, 0
+    dq s_set_card_library, s_set_imported, s_set_playlists, s_set_clear_library, s_set_clear_history
+    dq s_set_assoc_label, s_set_assoc_desc, 0
 set_search_terms_advanced:
-    dq s_set_card_advanced, s_set_hotkeys, s_set_remember, 0
+    dq s_set_card_advanced, s_set_hotkeys, s_set_remember, s_mi_close_tray, 0
 set_search_terms_about:
     dq s_set_card_about, s_set_about_tagline, s_set_about_engine, s_set_about_font
     dq s_set_about_version, 0
@@ -190,7 +200,7 @@ settings_update_search:
     ret
 
 settings_terms_match:
-    ; rcx = 以 0 结尾的 UT 字符串指针数组；命中返回 1
+    ; rcx = 以 0 结尾的 UTF-16 字符串指针数组；命中返回 1
     sub rsp, 0x28
     mov [rsp+0x20], rcx
 .loop:
@@ -226,7 +236,7 @@ settings_save:
     add rsp, 0x28
     ret
 
-;   事务入口；旧设置和稳定 last_track 侧存的状态分别由调用者核对。
+; P2 事务入口；旧设置和稳定 last_track 侧存的状态分别由调用者核对。
 settings_save_no_notify:
     sub rsp, 0x28
     call settings_save_core
@@ -1318,7 +1328,7 @@ draw_set_head_controls:
     mov [rel g_set_head_density_rect+8], eax
     add edx, SET_HEAD_SEG_H
     mov [rel g_set_head_density_rect+12], edx
-    ; 修复 /R6：搜索过滤时头部控件与卡片一致，只绘制/响应匹配的控件
+    ; 修复 F-08/R6：搜索过滤时头部控件与卡片一致，只绘制/响应匹配的控件
     cmp dword [rel g_search_len], 0
     je .draw_head_font
     test dword [rel g_set_search_head_mask], 1
@@ -1538,9 +1548,9 @@ draw_settings_page:
     xor edx, edx
     mov ecx, 100
     div ecx
-    cmp eax, 160
+    cmp eax, 176
     jge .h2_ok
-    mov eax, 160
+    mov eax, 176
 .h2_ok:
     mov [rsp+0x5C], eax
     mov eax, [rsp+0x54]
@@ -1650,11 +1660,18 @@ draw_settings_page:
     call draw_set_heading
     mov eax, [rsp+0x58]
     sub eax, 50
-    sub eax, SET_SEG_H
-    shr eax, 1
-    add eax, [rsp+0x70]
+    sub eax, SET_SEG_H*2
+    xor edx, edx
+    mov ecx, 3
+    div ecx
+    mov edx, eax
+    mov eax, [rsp+0x70]
     add eax, 34
+    add eax, edx
     mov [rsp+0x8C], eax
+    add eax, SET_SEG_H
+    add eax, edx
+    mov [rsp+0xB0], eax
     mov eax, [rsp+0x48]
     add eax, [rsp+0x44]
     sub eax, 20
@@ -1683,6 +1700,32 @@ draw_settings_page:
     lea r8, [rel set_theme_labels]
     mov r9d, [rel g_settings_theme]
     call draw_seg3
+    ; 界面字体来源
+    mov eax, [rsp+0x90]
+    mov [rel g_set_font_rect], eax
+    mov edx, [rsp+0xB0]
+    mov [rel g_set_font_rect+4], edx
+    add eax, SET_SEG_TOTAL
+    mov [rel g_set_font_rect+8], eax
+    add edx, SET_SEG_H
+    mov [rel g_set_font_rect+12], edx
+    SET_TEXT g_font_13, g_clr_text, FLAG_LEFT, SET_SEG_H
+    lea rcx, [rel s_set_font]
+    mov edx, [rsp+0x48]
+    add edx, 20
+    mov r8d, [rsp+0xB0]
+    mov r9d, [rsp+0x94]
+    call text_line
+    mov eax, [rel g_settings_font_mode]
+    cmp eax, 2
+    jbe .font_mode_ok
+    xor eax, eax
+.font_mode_ok:
+    mov r9d, eax
+    mov rcx, [rsp+0x90]
+    mov edx, [rsp+0xB0]
+    lea r8, [rel set_font_labels]
+    call draw_seg3
 .card_appearance_done:
     test dword [rel g_set_search_mask], 2
     jz .card_playback_done
@@ -1695,9 +1738,9 @@ draw_settings_page:
     call draw_set_heading
     mov eax, [rsp+0x5C]
     sub eax, 50
-    sub eax, 96
+    sub eax, 160
     xor edx, edx
-    mov ecx, 4
+    mov ecx, 6
     div ecx
     mov edx, eax
     mov eax, [rsp+0x74]
@@ -1710,6 +1753,12 @@ draw_settings_page:
     add eax, 32
     add eax, edx
     mov [rsp+0x9C], eax
+    add eax, 32
+    add eax, edx
+    mov [rsp+0xAC], eax
+    add eax, 32
+    add eax, edx
+    mov [rsp+0xB0], eax
     mov eax, [rsp+0x48]
     add eax, [rsp+0x44]
     sub eax, 20
@@ -1799,6 +1848,64 @@ draw_settings_page:
     add edx, 4
     mov r8d, [rel g_settings_resume]
     call draw_toggle
+    ; 淡入淡出
+    mov eax, [rsp+0x48]
+    add eax, [rsp+0x44]
+    sub eax, 64
+    mov [rsp+0xA0], eax
+    mov edx, eax
+    sub edx, [rsp+0x48]
+    sub edx, 28
+    mov [rsp+0xA4], edx
+    mov eax, [rsp+0x48]
+    add eax, 12
+    mov [rel g_set_fade_rect], eax
+    mov eax, [rsp+0xAC]
+    mov [rel g_set_fade_rect+4], eax
+    mov edx, [rsp+0x48]
+    add edx, [rsp+0x44]
+    sub edx, 12
+    mov [rel g_set_fade_rect+8], edx
+    mov eax, [rsp+0xAC]
+    add eax, 32
+    mov [rel g_set_fade_rect+12], eax
+    SET_TEXT g_font_13, g_clr_text, FLAG_LEFT, 30
+    lea rcx, [rel s_mi_fade]
+    mov edx, [rsp+0x48]
+    add edx, 20
+    mov r8d, [rsp+0xAC]
+    mov r9d, [rsp+0xA4]
+    call text_line
+    mov rcx, [rsp+0xA0]
+    mov edx, [rsp+0xAC]
+    add edx, 4
+    mov r8d, [rel g_fade_enabled]
+    call draw_toggle
+    ; 自动加载同名 LRC
+    mov eax, [rsp+0x48]
+    add eax, 12
+    mov [rel g_set_auto_lrc_rect], eax
+    mov eax, [rsp+0xB0]
+    mov [rel g_set_auto_lrc_rect+4], eax
+    mov edx, [rsp+0x48]
+    add edx, [rsp+0x44]
+    sub edx, 12
+    mov [rel g_set_auto_lrc_rect+8], edx
+    mov eax, [rsp+0xB0]
+    add eax, 32
+    mov [rel g_set_auto_lrc_rect+12], eax
+    SET_TEXT g_font_13, g_clr_text, FLAG_LEFT, 30
+    lea rcx, [rel s_mi_auto_lrc]
+    mov edx, [rsp+0x48]
+    add edx, 20
+    mov r8d, [rsp+0xB0]
+    mov r9d, [rsp+0xA4]
+    call text_line
+    mov rcx, [rsp+0xA0]
+    mov edx, [rsp+0xB0]
+    add edx, 4
+    mov r8d, [rel g_settings_auto_lrc]
+    call draw_toggle
 .card_playback_done:
     test dword [rel g_set_search_mask], 4
     jz .card_library_done
@@ -1811,9 +1918,9 @@ draw_settings_page:
     call draw_set_heading
     mov eax, [rsp+0x60]
     sub eax, 50
-    sub eax, 80
+    sub eax, 120
     xor edx, edx
-    mov ecx, 3
+    mov ecx, 4
     div ecx
     mov edx, eax
     mov eax, [rsp+0x78]
@@ -1825,7 +1932,10 @@ draw_settings_page:
     mov [rsp+0x98], eax
     add eax, 24
     add eax, edx
-    mov [rsp+0x9C], eax
+    mov [rsp+0xAC], eax
+    add eax, 40
+    add eax, edx
+    mov [rsp+0xB0], eax
     mov eax, [rel g_track_count]
     sub eax, TRACK_COUNT
     test eax, eax
@@ -1858,6 +1968,34 @@ draw_settings_page:
     mov r9d, [rsp+0x44]
     sub r9d, 40
     call text_line
+    ; 设为默认音乐播放器（可逆注册 11 种格式；关闭后恢复原关联）
+    mov rcx, [rsp+0x48]
+    add rcx, 20
+    mov edx, [rsp+0xAC]
+    lea r8, [rel s_set_assoc_label]
+    lea r9, [rel s_set_assoc_desc]
+    mov r10d, [rsp+0x44]
+    sub r10d, 96
+    call draw_set_row_label
+    mov rcx, [rsp+0x48]
+    add rcx, [rsp+0x44]
+    sub rcx, 64
+    mov edx, [rsp+0xAC]
+    add edx, 4
+    mov r8d, [rel g_assoc_enabled]
+    call draw_toggle
+    mov eax, [rsp+0x48]
+    add eax, 12
+    mov [rel g_set_assoc_rect], eax
+    mov edx, [rsp+0xAC]
+    mov [rel g_set_assoc_rect+4], edx
+    mov eax, [rsp+0x48]
+    add eax, [rsp+0x44]
+    sub eax, 12
+    mov [rel g_set_assoc_rect+8], eax
+    mov edx, [rsp+0xAC]
+    add edx, 40
+    mov [rel g_set_assoc_rect+12], edx
     ; 两个按钮
     mov eax, [rsp+0x44]
     sub eax, 44
@@ -1867,7 +2005,7 @@ draw_settings_page:
     add eax, 16
     mov [rsp+0xA4], eax
     mov rcx, rax
-    mov edx, [rsp+0x9C]
+    mov edx, [rsp+0xB0]
     mov r8d, [rsp+0xA0]
     mov r9d, 32
     lea r10, [rel s_set_clear_library]
@@ -1875,7 +2013,7 @@ draw_settings_page:
     call draw_set_button
     mov eax, [rsp+0xA4]
     mov [rel g_set_clear_library_rect], eax
-    mov edx, [rsp+0x9C]
+    mov edx, [rsp+0xB0]
     mov [rel g_set_clear_library_rect+4], edx
     add eax, [rsp+0xA0]
     mov [rel g_set_clear_library_rect+8], eax
@@ -1886,7 +2024,7 @@ draw_settings_page:
     add eax, 12
     mov [rsp+0xA8], eax
     mov rcx, rax
-    mov edx, [rsp+0x9C]
+    mov edx, [rsp+0xB0]
     mov r8d, [rsp+0xA0]
     mov r9d, 32
     lea r10, [rel s_set_clear_history]
@@ -1894,7 +2032,7 @@ draw_settings_page:
     call draw_set_button
     mov eax, [rsp+0xA8]
     mov [rel g_set_clear_history_rect], eax
-    mov edx, [rsp+0x9C]
+    mov edx, [rsp+0xB0]
     mov [rel g_set_clear_history_rect+4], edx
     add eax, [rsp+0xA0]
     mov [rel g_set_clear_history_rect+8], eax
@@ -1912,9 +2050,9 @@ draw_settings_page:
     call draw_set_heading
     mov eax, [rsp+0x64]
     sub eax, 50
-    sub eax, 96
+    sub eax, 144
     xor edx, edx
-    mov ecx, 3
+    mov ecx, 4
     div ecx
     mov edx, eax
     mov eax, [rsp+0x7C]
@@ -1924,6 +2062,9 @@ draw_settings_page:
     add eax, 48
     add eax, edx
     mov [rsp+0x98], eax
+    add eax, 48
+    add eax, edx
+    mov [rsp+0xAC], eax
     mov eax, [rsp+0x4C]
     add eax, [rsp+0x44]
     sub eax, 64
@@ -2002,6 +2143,31 @@ draw_settings_page:
     mov edx, [rsp+0x98]
     add edx, 48
     mov [rel g_set_remember_rect+12], edx
+    ; 关闭窗口时隐藏到托盘
+    mov rcx, [rsp+0x4C]
+    add rcx, 20
+    mov edx, [rsp+0xAC]
+    lea r8, [rel s_mi_close_tray]
+    xor r9d, r9d
+    mov r10d, [rsp+0x94]
+    call draw_set_row_label
+    mov rcx, [rsp+0x90]
+    mov edx, [rsp+0xAC]
+    add edx, 12
+    mov r8d, [rel g_settings_close_to_tray]
+    call draw_toggle
+    mov eax, [rsp+0x4C]
+    add eax, 12
+    mov [rel g_set_close_tray_rect], eax
+    mov edx, [rsp+0xAC]
+    mov [rel g_set_close_tray_rect+4], edx
+    mov eax, [rsp+0x4C]
+    add eax, [rsp+0x44]
+    sub eax, 12
+    mov [rel g_set_close_tray_rect+8], eax
+    mov edx, [rsp+0xAC]
+    add edx, 48
+    mov [rel g_set_close_tray_rect+12], edx
 .card_advanced_done:
     test dword [rel g_set_search_mask], 16
     jz .card_about_done
@@ -2364,10 +2530,43 @@ settings_click:
     lea r8, [rel g_set_theme_rect]
     call settings_segment_at
     cmp eax, 0
-    jl .check_repeat
+    jl .check_font
     mov [rel g_settings_theme], eax
     call settings_save
     call theme_apply
+    call invalidate_window
+    mov eax, 1
+    add rsp, 0x38
+    ret
+.check_font:
+    test dword [rel g_set_search_mask], 1
+    jz .check_repeat
+    mov ecx, [rsp+0x20]
+    mov edx, [rsp+0x24]
+    lea r8, [rel g_set_font_rect]
+    call settings_segment_at
+    cmp eax, 0
+    jl .check_repeat
+    test eax, eax
+    jz .font_harmony_click
+    cmp eax, 1
+    je .font_system_click
+    mov ecx, CMD_FONT_CUSTOM
+    call handle_menu_command
+    call invalidate_window
+    mov eax, 1
+    add rsp, 0x38
+    ret
+.font_harmony_click:
+    mov ecx, CMD_FONT_HARMONY
+    call handle_menu_command
+    call invalidate_window
+    mov eax, 1
+    add rsp, 0x38
+    ret
+.font_system_click:
+    mov ecx, CMD_FONT_SYSTEM
+    call handle_menu_command
     call invalidate_window
     mov eax, 1
     add rsp, 0x38
@@ -2412,7 +2611,7 @@ settings_click:
     lea r8, [rel g_set_resume_rect]
     call settings_point_in_rect
     test eax, eax
-    jz .check_hotkeys
+    jz .check_fade
     xor dword [rel g_settings_resume], 1
     cmp dword [rel g_settings_resume], 0
     je .resume_save
@@ -2423,9 +2622,40 @@ settings_click:
     mov eax, 1
     add rsp, 0x38
     ret
+.check_fade:
+    test dword [rel g_set_search_mask], 2
+    jz .check_auto_lrc
+    mov ecx, [rsp+0x20]
+    mov edx, [rsp+0x24]
+    lea r8, [rel g_set_fade_rect]
+    call settings_point_in_rect
+    test eax, eax
+    jz .check_auto_lrc
+    call fade_toggle
+    call settings_save
+    call invalidate_window
+    mov eax, 1
+    add rsp, 0x38
+    ret
+.check_auto_lrc:
+    test dword [rel g_set_search_mask], 2
+    jz .check_hotkeys
+    mov ecx, [rsp+0x20]
+    mov edx, [rsp+0x24]
+    lea r8, [rel g_set_auto_lrc_rect]
+    call settings_point_in_rect
+    test eax, eax
+    jz .check_hotkeys
+    xor dword [rel g_settings_auto_lrc], 1
+    call lyrics_cache_invalidate
+    call settings_save
+    call invalidate_window
+    mov eax, 1
+    add rsp, 0x38
+    ret
 .check_hotkeys:
     test dword [rel g_set_search_mask], 8
-    jz .check_clear_library
+    jz .check_assoc
     mov ecx, [rsp+0x20]
     mov edx, [rsp+0x24]
     lea r8, [rel g_set_hotkeys_rebind_rect]
@@ -2453,19 +2683,56 @@ settings_click:
     ret
 .check_remember:
     test dword [rel g_set_search_mask], 8
-    jz .check_clear_library
+    jz .check_assoc
     mov ecx, [rsp+0x20]
     mov edx, [rsp+0x24]
     lea r8, [rel g_set_remember_rect]
     call settings_point_in_rect
     test eax, eax
-    jz .check_clear_library
+    jz .check_close_tray
     xor dword [rel g_settings_remember], 1
     cmp dword [rel g_settings_remember], 0
     je .remember_save
     call settings_capture_window
 .remember_save:
     call settings_save
+    call invalidate_window
+    mov eax, 1
+    add rsp, 0x38
+    ret
+.check_close_tray:
+    test dword [rel g_set_search_mask], 8
+    jz .check_assoc
+    mov ecx, [rsp+0x20]
+    mov edx, [rsp+0x24]
+    lea r8, [rel g_set_close_tray_rect]
+    call settings_point_in_rect
+    test eax, eax
+    jz .check_assoc
+    xor dword [rel g_settings_close_to_tray], 1
+    call settings_save
+    call invalidate_window
+    mov eax, 1
+    add rsp, 0x38
+    ret
+.check_assoc:
+    test dword [rel g_set_search_mask], 4
+    jz .check_clear_library
+    mov ecx, [rsp+0x20]
+    mov edx, [rsp+0x24]
+    lea r8, [rel g_set_assoc_rect]
+    call settings_point_in_rect
+    test eax, eax
+    jz .check_clear_library
+    call assoc_toggle
+    test eax, eax
+    jnz .assoc_done
+    xor ecx, ecx
+    lea rdx, [rel s_assoc_fail]
+    lea r8, [rel s_app_name]
+    mov r9d, 0x30
+    call [__imp_MessageBoxW]
+.assoc_done:
     call invalidate_window
     mov eax, 1
     add rsp, 0x38

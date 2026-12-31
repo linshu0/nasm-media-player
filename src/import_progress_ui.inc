@@ -37,7 +37,7 @@ import_progress_ui_begin:
     add rsp, 0x28
     ret
 
-; 批尾撤掉临时文本并立即恢复原艺术家/ 状态行。可安全重复调用。
+; 批尾撤掉临时文本并立即恢复原艺术家/状态行。可安全重复调用。
 import_progress_ui_end:
     sub rsp, 0x28
     mov dword [rel g_import_progress_ui_visible], 0

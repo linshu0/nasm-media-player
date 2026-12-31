@@ -1,5 +1,5 @@
 ; ============================================================
-;  v1：丢失曲目的显式 Relink 最小切片
+; v1：丢失曲目的显式 Relink 最小切片
 ;
 ; 输入槽必须处于 MISSING/UNAVAILABLE，新文件必须是 BASS 可打开的普通文件。
 ; 原稳定 ID、slot 映射、generation/next_id/count 与 v1 格式保持不变；
@@ -37,7 +37,7 @@ s_relink_failed:
 
 section .text
 
-; rcx=输入路径，rdx=固定容量目标。保留原始大小写与斜杠，只做统一非空/容量/UT 校验并复制。
+; rcx=输入路径，rdx=固定容量目标。保留原始大小写与斜杠，只做统一非空/容量/UTF-16 校验并复制。
 ; 身份册在 identity_rebind_path 内另行规范化用于查找和去重，不得改写实际路径。
 relink_canonicalize:
     xchg rcx, rdx

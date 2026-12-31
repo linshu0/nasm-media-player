@@ -27,7 +27,7 @@ import zipfile
 
 FORMAT_NAME = "media-player-backup"
 FORMAT_VERSION = 2
-APP_VERSION = "v2.5.1"
+APP_VERSION = "v2.4-feat08-offline-2"
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_MEMBER_BYTES = 64 * 1024 * 1024
 MAX_TOTAL_BYTES = 128 * 1024 * 1024
@@ -53,7 +53,7 @@ LEGACY_WHITELIST: Tuple[str, ...] = (
     "metadata_ids_v1.dat",
     "lyrics_ids_v1.dat",
 )
-# 新格式在原顺序后追加  统计。state.bin 是 debug.inc 的诊断转储，不属用户数据。
+# 新格式在原顺序后追加 统计。state.bin 是 debug.inc 的诊断转储，不属用户数据。
 WHITELIST: Tuple[str, ...] = LEGACY_WHITELIST + ("history_stats_v1.dat",)
 WHITELIST_SET = frozenset(WHITELIST)
 BACKUP_WHITELISTS = {
@@ -286,7 +286,7 @@ def _parse_manifest(raw: bytes) -> Tuple[Dict[str, dict], frozenset, int]:
     try:
         manifest = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise BackupError(f"manifest.json 不是有效 UT JSON: {exc}") from exc
+        raise BackupError(f"manifest.json 不是有效 UTF-8 JSON: {exc}") from exc
     if not isinstance(manifest, dict):
         raise BackupError("manifest.json 顶层必须是对象")
     if manifest.get("format") != FORMAT_NAME:
